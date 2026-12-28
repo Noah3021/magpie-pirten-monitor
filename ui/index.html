@@ -20,31 +20,31 @@
         </div>
       </header>
 
-      <section class="ledger-strip" aria-label="今日战绩总览">
+      <section class="ledger-strip" aria-label="本地观测总览">
         <div class="ledger-cell">
-          <span class="ledger-label">今日开启会话</span>
+          <span class="ledger-label">今日观测到的用户会话</span>
           <span class="ledger-value" id="statTodayTotal">0</span>
-          <span class="ledger-note">独立判卷窗口</span>
+          <span class="ledger-note">包含今日有活动的已有会话</span>
         </div>
         <div class="ledger-cell">
-          <span class="ledger-label">已稳妥合格</span>
-          <span class="ledger-value ink-green" id="statTodayQualified">0</span>
-          <span class="ledger-note">用户 ≥2 轮且保守 ≥15 回合</span>
+          <span class="ledger-label">达到本地计数条件</span>
+          <span class="ledger-value ink-green" id="statTodayReady">0</span>
+          <span class="ledger-note" id="localThresholdNote">用户消息 ≥2 条且完成回合 ≥15</span>
         </div>
         <div class="ledger-cell">
-          <span class="ledger-label">本地合规率预估</span>
-          <span class="ledger-value" id="statComplianceRate">100%</span>
-          <span class="ledger-note">防半截废卷拉低通过率</span>
+          <span class="ledger-label">等待响应的会话</span>
+          <span class="ledger-value" id="statRunning">0</span>
+          <span class="ledger-note">未归档且尚未收到响应的会话</span>
         </div>
         <div class="ledger-cell">
-          <span class="ledger-label">未满 15 轮闲置抢救</span>
+          <span class="ledger-label">待跟进会话</span>
           <span class="ledger-value ink-amber" id="statRescueCount">0</span>
-          <span class="ledger-note">建议切回补满 15 轮</span>
+          <span class="ledger-note">检查任务与验证是否完成</span>
         </div>
         <div class="ledger-cell">
-          <span class="ledger-label">交接预警 / 违规风险</span>
+          <span class="ledger-label">交接预警 / 风险提醒</span>
           <span class="ledger-value ink-red" id="statAlertCount">0</span>
-          <span class="ledger-note">78轮 / 180K / 规则巡检</span>
+          <span class="ledger-note">本地观察，不代表官方判卷</span>
         </div>
       </section>
 
@@ -56,7 +56,7 @@
         <div class="handoff-actions">
           <button type="button" class="btn btn-amber" id="btnCopyWriteHandoff">复制「催写 5 小节 HANDOFF.md」指令</button>
           <button type="button" class="btn btn-primary" id="btnCopyResumeHandoff">复制「阅读 HANDOFF.md 继续执行」首句</button>
-          <button type="button" class="btn" id="btnCopyAgentsMd">复制官方 AGENTS.md 避坑规范</button>
+          <button type="button" class="btn" id="btnCopyAgentsMd">复制开发与交接规范</button>
         </div>
       </section>
 
@@ -78,11 +78,11 @@
             <input type="text" id="optTargetModel" class="field-input" />
           </label>
           <label class="field-group">
-            <span class="field-label">总调用预警线（上限 100 次）</span>
+            <span class="field-label">请求尝试预警线（参考预算 100 次）</span>
             <input type="number" id="optWarnCalls" class="field-input" min="10" max="99" />
           </label>
           <label class="field-group">
-            <span class="field-label">助手+工具轮次预警线</span>
+            <span class="field-label">助手与工具条目预警线</span>
             <input type="number" id="optWarnTurns" class="field-input" min="10" max="99" />
           </label>
           <label class="field-group">
@@ -90,38 +90,49 @@
             <input type="number" id="optWarnTokens" class="field-input" step="5000" min="20000" max="245000" />
           </label>
           <label class="field-group">
-            <span class="field-label">合格所需最少保守回合数</span>
+            <span class="field-label">本地进度参考回合数</span>
             <input type="number" id="optMinQualifyRounds" class="field-input" min="1" max="50" />
           </label>
           <label class="field-group">
-            <span class="field-label">未满合格闲置提醒（分钟）</span>
+            <span class="field-label">未达本地计数条件的闲置提醒（分钟）</span>
             <input type="number" id="optIdleRescueMinutes" class="field-input" min="1" max="240" />
           </label>
         </div>
         <div class="checkbox-row">
           <label>
             <input type="checkbox" id="optDesktopNotifications" />
-            开启 Windows 系统桌面弹窗提醒（78轮 / 180K / 违规时触发）
+            开启 Windows 系统桌面弹窗提醒（78条目 / 180K / 重要风险时触发）
           </label>
           <label>
             <input type="checkbox" id="optAutoMergeSubagents" />
-            自动将窗口内部派出的 Codex 子代理调用计入主窗口 100 次额度
+            依据明确父会话 ID，合并子代理请求统计
           </label>
         </div>
         <div class="settings-footer">
-          <button type="button" class="btn" id="btnResetSettings">恢复官方推荐默认值</button>
+          <button type="button" class="btn" id="btnResetSettings">恢复默认值</button>
           <button type="button" class="btn btn-primary" id="btnSaveSettings">保存设置</button>
         </div>
       </section>
 
+      <p class="session-meta">本页显示本地观测；用户消息数不等于有效交流次数。官方质量、冷静期与采用结果请到 Pirten 查看。</p>
+
       <div id="globalBannerList" class="banner-list"></div>
 
-      <section class="section-block" aria-label="活跃监控窗口">
+      <section class="section-block" aria-label="未归档用户会话">
         <div class="section-header">
-          <h2 class="section-title">正在跟踪的会话窗口</h2>
-          <span class="section-count" id="activeCountLabel">0 个活跃窗口</span>
+          <h2 class="section-title">未归档的用户会话</h2>
+          <span class="section-count" id="activeCountLabel">0 条未归档 · 0 条待响应</span>
         </div>
         <div id="activeSessionList" class="session-list"></div>
+      </section>
+
+      <section class="section-block hidden" id="backgroundSection" aria-label="后台任务">
+        <div class="section-header">
+          <h2 class="section-title">后台记忆任务</h2>
+          <span class="section-count" id="backgroundCountLabel">0 条未归档</span>
+        </div>
+        <p class="session-meta">按任务特征识别，单独展示；这些请求仍可能被 Pirten 采集。</p>
+        <div id="backgroundSessionList" class="session-list"></div>
       </section>
 
       <section class="section-block" id="archivedSection" aria-label="已交接历史归档">

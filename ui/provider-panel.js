@@ -5,7 +5,7 @@
 (function () {
   const UI = window.PirtenSharedUI;
   let rawSnapshot = window.__PIRTEN_LIVE_STATE__ || null;
-  let userOptions = Object.assign({}, UI.DEFAULT_OPTS);
+  let userOptions = {};
 
   function el(id) {
     return document.getElementById(id);
@@ -13,8 +13,8 @@
 
   function renderPanel() {
     const vm = UI.projectViewModelWithOptions(rawSnapshot, userOptions);
-    el("panelStatQualified").textContent = vm.summary.todayQualified + " / " + vm.summary.todayTotal;
-    el("panelStatRate").textContent = vm.summary.complianceRate + "%";
+    el("panelStatReady").textContent = vm.summary.todayReady + " / " + vm.summary.todayTotal;
+    el("panelStatRunning").textContent = String(vm.summary.runningCount);
     el("panelStatRescue").textContent = String(vm.summary.rescueCount);
     el("panelStatAlert").textContent = String(vm.summary.alertCount);
 
@@ -24,7 +24,7 @@
     if (vm.activeSessions.length === 0) {
       const meta = document.createElement("div");
       meta.className = "session-meta";
-      meta.textContent = "暂无正在运行的 Pirten 会话（完整详情与历史列表可在左侧栏「Pirten 监控台」查看）。";
+      meta.textContent = "暂无未归档的用户会话（完整详情与历史列表可在左侧栏「Pirten 监控台」查看）。";
       box.appendChild(meta);
       return;
     }
@@ -40,7 +40,7 @@
     const titleWrap = document.createElement("div");
     titleWrap.className = "session-title-wrap";
     const title = document.createElement("strong");
-    title.textContent = "最近活跃窗口：「" + latest.title + "」";
+    title.textContent = "最近活动的用户会话：「" + latest.title + "」 · " + latest.provider;
     const pill = document.createElement("span");
     pill.className = "status-pill";
     pill.setAttribute("data-level", latest.status.level);
@@ -52,14 +52,17 @@
     const nums = document.createElement("span");
     nums.className = "session-meta";
     nums.textContent =
-      "总调用 " +
+      "请求尝试 " +
       latest.totalCalls +
-      "/100 · 用户 " +
+      "/" + vm.options.maxCalls + " · 用户消息 " +
       latest.userTurns +
-      "/2 · 保守 " +
+      "/" + vm.options.minUserTurns + " · 完成 " +
       latest.conservativeRounds +
-      "/15 回合 · 上下文 " +
+      "/" + vm.options.minQualifyRounds + " 回合 · 上下文峰值 " +
       UI.formatTokens(latest.inputTokens);
+    if (latest.countSource === "unverified") {
+      nums.textContent = "请求尝试 " + latest.totalCalls + "/" + vm.options.maxCalls + " · 消息与回合待核对 · 上下文峰值 " + UI.formatTokens(latest.inputTokens);
+    }
     head.appendChild(nums);
     card.appendChild(head);
 
@@ -67,9 +70,9 @@
     envBox.className = "envelope-box";
     envBox.appendChild(
       UI.buildFlightEnvelopeSvg(
-        Math.max(latest.totalCalls, latest.strictTurns),
-        vm.options.minQualifyRounds,
+        latest.totalCalls,
         vm.options.warnCalls,
+        vm.options.dangerCalls,
         vm.options.maxCalls,
         latest.status.level
       )

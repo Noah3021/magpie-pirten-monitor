@@ -85,6 +85,8 @@ export function createPirtenHooksRuntime(config = {}) {
       const now = clock();
       const opts = syncOptionsFromCtx(ctx);
       const boundReqId = ctx && typeof ctx === "object" ? ctxRequestMap.get(ctx) || null : null;
+      if (!boundReqId) return undefined;
+      ctxRequestMap.delete(ctx);
       const res = recordGatewayResponse(state, reply, ctx, opts, now, boundReqId);
       if (res.tracked) {
         persistStateAndSnapshot(state, opts, rootDir, now);
@@ -123,7 +125,7 @@ function getDefaultRuntime() {
 }
 
 // 在非 node --test 环境下（即真实被 Magpie Bun 插件宿主加载时），预初始化以立即生成初始快照
-if (!process.execArgv.includes("--test") && !process.argv.includes("--test")) {
+if (!process.env.NODE_TEST_CONTEXT && !process.execArgv.includes("--test") && !process.argv.includes("--test")) {
   getDefaultRuntime();
 }
 

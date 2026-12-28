@@ -3,7 +3,7 @@
  *
  * 设计准则：
  * 1. 100% 旁路只读：只读取请求/响应结构提取统计量，绝不修改原对象，绝不落盘原始代码或密钥。
- * 2. 下限从严：合格判定按「真实用户对话 ≥ 2 轮」且「保守有效模型回合 ≥ 15 轮」（单回合多工具调用只算 1 回合）。
+ * 2. 本地进度：用户消息与已完成模型回合分别统计，不替代服务端质量判定。
  * 3. 上限从紧：交接预警按「总调用次数(含503重试/中断/子代理) ≥ 78」、「助手+工具明细轮次 ≥ 78」、「输入上下文 ≥ 180K」三线谁先撞线谁先报警。
  */
 
@@ -32,7 +32,7 @@ export function normalizeOptions(raw = {}) {
     const parsed = Number(val);
     return Number.isFinite(parsed) && parsed >= min ? parsed : fallback;
   };
-  return {
+  const opts = {
     providerId: String(raw.providerId ?? DEFAULT_OPTIONS.providerId).trim().toLowerCase() || "pirten",
     targetModel: String(raw.targetModel ?? DEFAULT_OPTIONS.targetModel).trim().toLowerCase() || "gpt-6.3-astra",
     warnCalls: num(raw.warnCalls, DEFAULT_OPTIONS.warnCalls),
@@ -56,6 +56,12 @@ export function normalizeOptions(raw = {}) {
         : {},
     clearBeforeTimestamp: Number.isFinite(Number(raw.clearBeforeTimestamp)) ? Number(raw.clearBeforeTimestamp) : 0
   };
+  opts.warnCalls = Math.min(opts.warnCalls, opts.maxCalls);
+  opts.dangerCalls = Math.min(opts.maxCalls, Math.max(opts.dangerCalls, opts.warnCalls));
+  opts.dangerTurns = Math.max(opts.dangerTurns, opts.warnTurns);
+  opts.warnTokens = Math.min(opts.warnTokens, opts.maxTokens);
+  opts.dangerTokens = Math.min(opts.maxTokens, Math.max(opts.dangerTokens, opts.warnTokens));
+  return opts;
 }
 
 export function createInitialState(now = Date.now()) {
@@ -91,13 +97,36 @@ export function parseModelRoute(body = {}, ctx = {}) {
 
   const explicitProvider = String(ctx?.provider ?? ctx?.vendor ?? "").trim().toLowerCase();
   const accountId = String(ctx?.account ?? "").trim().toLowerCase();
-  const provider = explicitProvider || providerFromModel || (accountId.startsWith("pirten") ? "pirten" : "");
+  const accountProvider = accountId.split(/[/:]/, 1)[0];
+  const provider = explicitProvider || providerFromModel || accountProvider;
 
   return {
     rawModel: chosen || rawBodyModel,
     bareModel: bareModel.toLowerCase(),
-    provider
+    provider,
+    routeSource: explicitProvider ? "context" : providerFromModel ? "model_prefix" : accountProvider ? "account" : "unknown"
   };
+}
+
+function sessionRootForProvider(state, rawKey, provider) {
+  if (!rawKey) return "";
+  const scoped = `${provider}/${rawKey}`;
+  for (const id of [state.rawToRoot?.[scoped], scoped, state.rawToRoot?.[rawKey], rawKey]) {
+    if (id && state.sessions?.[id]?.provider === provider) return id;
+  }
+  return "";
+}
+
+function ownSessionId(state, rawKey, provider) {
+  const scoped = `${provider}/${rawKey}`;
+  if (state.sessions[scoped]) return scoped;
+  return state.sessions[rawKey] && state.sessions[rawKey].provider !== provider ? scoped : rawKey;
+}
+
+function setSessionMapping(state, rawKey, root, provider) {
+  state.rawToRoot[`${provider}/${rawKey}`] = root;
+  const old = state.rawToRoot[rawKey];
+  if (!old || state.sessions[old]?.provider === provider) state.rawToRoot[rawKey] = root;
 }
 
 /**
@@ -107,26 +136,17 @@ export function classifyTrafficRelevance(body = {}, ctx = {}, state, options) {
   const opts = normalizeOptions(options);
   const route = parseModelRoute(body, ctx);
   const explicitKey = extractExplicitSessionKey(body, ctx);
-  const isKnownPirtenSession = Boolean(
-    explicitKey && (state?.sessions?.[explicitKey] || state?.rawToRoot?.[explicitKey])
-  );
+  const knownRoot = sessionRootForProvider(state || {}, explicitKey, opts.providerId);
+  const isKnownPirtenSession = Boolean(knownRoot);
 
   const isAutoReview =
     route.bareModel.includes("codex-auto-review") ||
     route.rawModel.toLowerCase().includes("codex-auto-review");
 
-  const matchesProvider =
-    route.provider === opts.providerId ||
-    route.rawModel.toLowerCase().startsWith(`${opts.providerId}/`);
-
-  const matchesTargetModel =
-    route.bareModel === opts.targetModel ||
-    route.bareModel.includes(opts.targetModel);
-
-  const isPirtenTraffic = matchesProvider || matchesTargetModel;
+  const isPirtenTraffic = route.provider === opts.providerId;
 
   return {
-    relevant: isPirtenTraffic || isAutoReview || isKnownPirtenSession,
+    relevant: isPirtenTraffic || isKnownPirtenSession,
     isPirtenTraffic,
     isAutoReview,
     isKnownPirtenSession,
@@ -142,6 +162,7 @@ export function extractExplicitSessionKey(body = {}, ctx = {}) {
   const candidates = [
     ctx?.session,
     ctx?.headers?.["session-id"],
+    ctx?.headers?.["session_id"],
     ctx?.headers?.["x-magpie-session"],
     ctx?.headers?.["x-session-id"],
     body?.session_id,
@@ -172,7 +193,8 @@ const SYNTHETIC_XML_BLOCKS = [
   /<system-reminder\b[\s\S]*?<\/system-reminder>/gi,
   /<collaboration_mode\b[\s\S]*?<\/collaboration_mode>/gi,
   /<app-context\b[\s\S]*?<\/app-context>/gi,
-  /<subagent_notification\b[\s\S]*?<\/subagent_notification>/gi
+  /<subagent_notification\b[\s\S]*?<\/subagent_notification>/gi,
+  /<turn_aborted\b[\s\S]*?<\/turn_aborted>/gi
 ];
 
 export function stripCodexSyntheticEnvelopes(text = "") {
@@ -181,17 +203,13 @@ export function stripCodexSyntheticEnvelopes(text = "") {
   for (const pattern of SYNTHETIC_XML_BLOCKS) {
     cleaned = cleaned.replace(pattern, " ");
   }
-  // Codex 有时将 AGENTS.md 作为独立首条 user 消息注入：# AGENTS.md instructions for ...
-  if (/^\s*#\s*AGENTS\.md\s+instructions\b/i.test(cleaned) && /<\/INSTRUCTIONS>\s*$/i.test(text.trim())) {
-    return "";
+  cleaned = cleaned.replace(/^\s*#\s*AGENTS\.md\s+instructions\b[^\r\n]*(?:\r?\n|$)/i, "");
+  // 附件元数据与实际请求位于同一条 Desktop 消息中。
+  if (/^\s*#\s*Files mentioned by the user:/i.test(cleaned)) {
+    const request = /^##\s*My request:\s*$/im.exec(cleaned);
+    if (request) cleaned = cleaned.slice(request.index + request[0].length);
   }
-  if (/^\s*#\s*AGENTS\.md\s+instructions\s+for\b/i.test(cleaned) && !cleaned.includes("\n\nUser:")) {
-    // 若整条消息纯粹是 AGENTS.md 引导块
-    const lines = cleaned.trim().split(/\r?\n/);
-    if (lines.length >= 2 && /^#\s*AGENTS\.md\s+instructions\b/i.test(lines[0])) {
-      return "";
-    }
-  }
+  cleaned = cleaned.replace(/^\s*User:\s*/i, "");
   return cleaned.trim();
 }
 
@@ -259,284 +277,136 @@ const TOOL_OUTPUT_ITEM_TYPES = new Set([
 /**
  * 解析 /v1/responses 或 /v1/chat/completions 请求体中的轮次、文本与上下文估算
  */
+const UNFINISHED_STATUSES = new Set(["failed", "incomplete", "cancelled", "canceled", "in_progress", "queued"]);
+
+function hasAttachment(content) {
+  return Array.isArray(content) && content.some(part =>
+    part && ["input_image", "image_url", "input_file"].includes(part.type)
+  );
+}
+
 export function parseRequestPayload(body = {}) {
-  const instructionsText = typeof body?.instructions === "string" ? body.instructions : "";
+  const instructionsText = typeof body.instructions === "string" ? body.instructions : "";
+  const items = typeof body.input === "string"
+    ? [{ role: "user", content: body.input }]
+    : Array.isArray(body.input) ? body.input : Array.isArray(body.messages) ? body.messages : [];
   let humanUserTurns = 0;
   let rawUserItems = 0;
   let assistantMessages = 0;
   let toolCallItems = 0;
   let toolOutputItems = 0;
   let historyConservativeRounds = 0;
-  let totalItems = 0;
   let firstHumanPrompt = "";
   let latestHumanPrompt = "";
-  let hasCompactionMarker = false;
+  let compactionEvidence = null;
   let inModelGenerationBlock = false;
   let lastItemKind = "none";
-
   const textAccumulator = [instructionsText];
 
-  const observeCompactionText = (txt) => {
-    if (!txt) return;
-    if (
-      /(?:^|\s)\/compact(?:\s|$)/i.test(txt) ||
-      /<compact_summary\b/i.test(txt) ||
-      /conversation\s+was\s+compacted/i.test(txt) ||
-      /上下文已(?:被)?压缩/.test(txt)
-    ) {
-      hasCompactionMarker = true;
-    }
-  };
+  function observeGeneration() {
+    if (!inModelGenerationBlock) historyConservativeRounds++;
+    inModelGenerationBlock = true;
+  }
 
-  observeCompactionText(instructionsText);
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const type = String(item.type ?? "").toLowerCase();
+    const role = String(item.role ?? "").toLowerCase();
+    const text = extractContentText(item.content ?? item);
+    if (text) textAccumulator.push(text);
 
-  if (typeof body?.input === "string") {
-    totalItems = 1;
-    rawUserItems = 1;
-    textAccumulator.push(body.input);
-    observeCompactionText(body.input);
-    const cleaned = stripCodexSyntheticEnvelopes(body.input);
-    if (cleaned) {
-      humanUserTurns = 1;
-      firstHumanPrompt = cleaned;
-      latestHumanPrompt = cleaned;
-    }
-    lastItemKind = "user";
-  } else if (Array.isArray(body?.input)) {
-    const items = body.input;
-    totalItems = items.length;
-
-    for (const item of items) {
-      if (!item || typeof item !== "object") continue;
-      const type = String(item.type ?? "").toLowerCase();
-      const role = String(item.role ?? "").toLowerCase();
-
-      if (TOOL_CALL_ITEM_TYPES.has(type)) {
-        toolCallItems++;
-        if (!inModelGenerationBlock) {
-          historyConservativeRounds++;
-          inModelGenerationBlock = true;
-        }
-        const argText =
-          typeof item.arguments === "string"
-            ? item.arguments
-            : typeof item.input === "string"
-              ? item.input
-              : JSON.stringify(item.arguments ?? item.input ?? "");
-        textAccumulator.push(`${item.name ?? ""} ${argText}`);
-        lastItemKind = "tool_call";
-        continue;
+    if (type === "compaction") {
+      compactionEvidence = "structured";
+      inModelGenerationBlock = false;
+    } else if (TOOL_CALL_ITEM_TYPES.has(type)) {
+      textAccumulator.push(`${item.name ?? ""} ${typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? item.input ?? "")}`);
+      if (UNFINISHED_STATUSES.has(item.status)) continue;
+      toolCallItems++;
+      observeGeneration();
+      lastItemKind = "tool_call";
+    } else if (TOOL_OUTPUT_ITEM_TYPES.has(type) || role === "tool" || role === "function") {
+      toolOutputItems++;
+      inModelGenerationBlock = false;
+      if (item.output) textAccumulator.push(typeof item.output === "string" ? item.output : extractContentText(item.output));
+      lastItemKind = "tool_output";
+    } else if (type === "reasoning") {
+      const summary = extractContentText(item.summary);
+      if (summary) textAccumulator.push(summary);
+    } else if (role === "assistant") {
+      if (UNFINISHED_STATUSES.has(item.status)) continue;
+      const calls = Array.isArray(item.tool_calls) ? item.tool_calls : [];
+      if (text.trim()) assistantMessages++;
+      if (text.trim() || calls.length) observeGeneration();
+      toolCallItems += calls.length;
+      for (const call of calls) textAccumulator.push(`${call.function?.name ?? ""} ${call.function?.arguments ?? ""}`);
+      lastItemKind = calls.length ? "tool_call" : "assistant";
+    } else if (role === "system" || role === "developer") {
+      inModelGenerationBlock = false;
+    } else if (role === "user" || (!role && type === "input_text")) {
+      rawUserItems++;
+      inModelGenerationBlock = false;
+      const cleaned = stripCodexSyntheticEnvelopes(text);
+      if (cleaned || hasAttachment(item.content)) {
+        humanUserTurns++;
+        const prompt = cleaned || "图片或附件反馈";
+        if (!firstHumanPrompt) firstHumanPrompt = prompt;
+        latestHumanPrompt = prompt;
+        if (/^\/compact(?:\s+[^\n]*)?$/i.test(cleaned) && !compactionEvidence) compactionEvidence = "command";
       }
-
-      if (TOOL_OUTPUT_ITEM_TYPES.has(type)) {
-        toolOutputItems++;
-        inModelGenerationBlock = false;
-        const outText =
-          typeof item.output === "string" ? item.output : extractContentText(item.output);
-        textAccumulator.push(outText);
-        lastItemKind = "tool_output";
-        continue;
-      }
-
-      if (type === "reasoning") {
-        // reasoning 属于同一个助手生成回合的思考块，不单独多算回合
-        const summaryText = extractContentText(item.summary ?? item.content);
-        if (summaryText) textAccumulator.push(summaryText);
-        continue;
-      }
-
-      if (role === "assistant") {
-        assistantMessages++;
-        if (!inModelGenerationBlock) {
-          historyConservativeRounds++;
-          inModelGenerationBlock = true;
-        }
-        const txt = extractContentText(item.content);
-        textAccumulator.push(txt);
-        observeCompactionText(txt);
-        // 若同一轮回复还带了 OpenAI chat 风格的 item.tool_calls
-        if (Array.isArray(item.tool_calls) && item.tool_calls.length > 0) {
-          toolCallItems += item.tool_calls.length;
-          for (const tc of item.tool_calls) {
-            textAccumulator.push(`${tc?.function?.name ?? ""} ${tc?.function?.arguments ?? ""}`);
-          }
-          lastItemKind = "tool_call";
-        } else {
-          lastItemKind = "assistant";
-        }
-        continue;
-      }
-
-      if (role === "tool") {
-        toolOutputItems++;
-        inModelGenerationBlock = false;
-        textAccumulator.push(extractContentText(item.content));
-        lastItemKind = "tool_output";
-        continue;
-      }
-
-      if (role === "system" || role === "developer") {
-        inModelGenerationBlock = false;
-        const txt = extractContentText(item.content);
-        textAccumulator.push(txt);
-        observeCompactionText(txt);
-        continue;
-      }
-
-      if (role === "user" || (!role && type === "input_text")) {
-        rawUserItems++;
-        inModelGenerationBlock = false;
-        const rawTxt = role === "user" ? extractContentText(item.content) : extractContentText(item);
-        textAccumulator.push(rawTxt);
-        observeCompactionText(rawTxt);
-        const cleaned = stripCodexSyntheticEnvelopes(rawTxt);
-        if (cleaned) {
-          humanUserTurns++;
-          if (!firstHumanPrompt) firstHumanPrompt = cleaned;
-          latestHumanPrompt = cleaned;
-        }
-        lastItemKind = "user";
-      }
-    }
-  } else if (Array.isArray(body?.messages)) {
-    // 兼容 /v1/chat/completions 协议
-    const messages = body.messages;
-    totalItems = messages.length;
-    for (const msg of messages) {
-      if (!msg || typeof msg !== "object") continue;
-      const role = String(msg.role ?? "").toLowerCase();
-      const txt = extractContentText(msg.content);
-      textAccumulator.push(txt);
-      observeCompactionText(txt);
-
-      if (role === "system" || role === "developer") {
-        inModelGenerationBlock = false;
-      } else if (role === "user") {
-        rawUserItems++;
-        inModelGenerationBlock = false;
-        const cleaned = stripCodexSyntheticEnvelopes(txt);
-        if (cleaned) {
-          humanUserTurns++;
-          if (!firstHumanPrompt) firstHumanPrompt = cleaned;
-          latestHumanPrompt = cleaned;
-        }
-        lastItemKind = "user";
-      } else if (role === "assistant") {
-        const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
-        if (txt || !hasToolCalls) {
-          assistantMessages++;
-        }
-        if (!inModelGenerationBlock) {
-          historyConservativeRounds++;
-          inModelGenerationBlock = true;
-        }
-        if (hasToolCalls) {
-          toolCallItems += msg.tool_calls.length;
-          for (const tc of msg.tool_calls) {
-            textAccumulator.push(`${tc?.function?.name ?? ""} ${tc?.function?.arguments ?? ""}`);
-          }
-          lastItemKind = "tool_call";
-        } else {
-          lastItemKind = "assistant";
-        }
-      } else if (role === "tool" || role === "function") {
-        toolOutputItems++;
-        inModelGenerationBlock = false;
-        lastItemKind = "tool_output";
-      }
+      lastItemKind = "user";
     }
   }
 
-  const toolsJson = Array.isArray(body?.tools) ? JSON.stringify(body.tools) : "";
-  const joinedConversationText = textAccumulator.filter(Boolean).join("\n");
-  const estimatedChars = joinedConversationText.length + toolsJson.length;
-  const estimatedInputTokens =
-    estimateTextTokens(joinedConversationText) + Math.ceil(toolsJson.length / 4.2);
-
+  const toolsJson = Array.isArray(body.tools) ? JSON.stringify(body.tools) : "";
+  const fullScannableText = textAccumulator.filter(Boolean).join("\n");
   return {
-    instructionsText,
-    humanUserTurns,
-    rawUserItems,
-    assistantMessages,
-    toolCallItems,
-    toolOutputItems,
-    historyConservativeRounds,
+    instructionsText, humanUserTurns, rawUserItems, assistantMessages,
+    toolCallItems, toolOutputItems, historyConservativeRounds,
     historyStrictTurns: assistantMessages + toolCallItems,
-    totalItems,
-    firstHumanPrompt,
-    latestHumanPrompt,
-    hasCompactionMarker,
-    estimatedChars,
-    estimatedInputTokens,
-    lastItemKind,
-    fullScannableText: joinedConversationText
+    totalItems: items.length, firstHumanPrompt, latestHumanPrompt,
+    compactionEvidence, isIncremental: Boolean(body.previous_response_id),
+    estimatedChars: fullScannableText.length + toolsJson.length,
+    estimatedInputTokens: estimateTextTokens(fullScannableText) + Math.ceil(toolsJson.length / 4.2),
+    lastItemKind, fullScannableText
   };
 }
 
-/**
- * 解析响应对象中的 usage Token 与本次输出包含的回复/工具调用信息
- */
+/** 成功完成且有可观察输出的响应才计入本地回合。 */
 export function parseResponsePayload(reply = {}, ctx = {}) {
-  const httpStatus = Number(ctx?.status ?? reply?.status_code ?? (reply?.error ? 500 : 200));
-  const isError =
-    Boolean(reply?.error) ||
-    (Number.isFinite(httpStatus) && httpStatus >= 400);
-
-  const usage = reply?.usage ?? reply?.response?.usage ?? null;
-  const actualInputTokens = Number(
-    usage?.input_tokens ?? usage?.prompt_tokens ?? 0
-  );
-  const actualOutputTokens = Number(
-    usage?.output_tokens ?? usage?.completion_tokens ?? 0
-  );
-
+  const response = reply?.response ?? reply ?? {};
+  const httpStatus = Number(ctx.status ?? reply?.status_code ?? (response.error ? 500 : 200));
+  const finishReason = response.choices?.[0]?.finish_reason;
+  const isError = ctx.success === false || Boolean(response.error) ||
+    (Number.isFinite(httpStatus) && httpStatus >= 400) ||
+    UNFINISHED_STATUSES.has(response.status) || ["length", "content_filter"].includes(finishReason);
+  const usage = response.usage ?? reply?.usage;
+  const input = Number(usage?.input_tokens ?? usage?.prompt_tokens ?? 0);
+  const output = Number(usage?.output_tokens ?? usage?.completion_tokens ?? 0);
   let emittedAssistantMsg = 0;
   let emittedToolCalls = 0;
-
-  const outputItems = Array.isArray(reply?.output)
-    ? reply.output
-    : Array.isArray(reply?.response?.output)
-      ? reply.response.output
-      : null;
-
-  if (outputItems) {
-    for (const item of outputItems) {
-      if (!item || typeof item !== "object") continue;
-      const type = String(item.type ?? "").toLowerCase();
-      if (TOOL_CALL_ITEM_TYPES.has(type)) {
-        emittedToolCalls++;
-      } else if (type === "message" || String(item.role ?? "").toLowerCase() === "assistant") {
-        emittedAssistantMsg++;
-      }
+  if (!isError && Array.isArray(response.output)) {
+    for (const item of response.output) {
+      if (!item || UNFINISHED_STATUSES.has(item.status)) continue;
+      if (TOOL_CALL_ITEM_TYPES.has(item.type)) emittedToolCalls++;
+      else if ((item.type === "message" || item.role === "assistant") && extractContentText(item.content).trim()) emittedAssistantMsg++;
     }
-  } else if (Array.isArray(reply?.choices)) {
-    const msg = reply.choices[0]?.message ?? reply.choices[0]?.delta;
-    if (msg) {
-      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-        emittedToolCalls += msg.tool_calls.length;
-      }
-      if (msg.content) {
-        emittedAssistantMsg += 1;
-      }
+  } else if (!isError && Array.isArray(response.choices)) {
+    const message = response.choices[0]?.message;
+    if (message) {
+      emittedToolCalls = Array.isArray(message.tool_calls) ? message.tool_calls.length : 0;
+      if (extractContentText(message.content).trim()) emittedAssistantMsg++;
     }
-  } else if (!isError && reply && typeof reply === "object" && Object.keys(reply).length > 0) {
-    // 若流式汇总只给了非空成功完成通知
-    emittedAssistantMsg = 1;
   }
-
-  const emittedAny = !isError && (emittedAssistantMsg > 0 || emittedToolCalls > 0 || actualOutputTokens > 0);
-
+  const emittedAny = !isError && (emittedAssistantMsg > 0 || emittedToolCalls > 0);
   return {
     httpStatus: Number.isFinite(httpStatus) ? httpStatus : 200,
-    isError,
-    is503: httpStatus === 503,
-    actualInputTokens: Number.isFinite(actualInputTokens) && actualInputTokens > 0 ? actualInputTokens : 0,
-    actualOutputTokens: Number.isFinite(actualOutputTokens) && actualOutputTokens > 0 ? actualOutputTokens : 0,
-    emittedAssistantMsg,
-    emittedToolCalls,
+    isError, is503: httpStatus === 503,
+    actualInputTokens: Number.isFinite(input) && input > 0 ? input : 0,
+    actualOutputTokens: Number.isFinite(output) && output > 0 ? output : 0,
+    emittedAssistantMsg, emittedToolCalls,
     emittedConservativeRound: emittedAny ? 1 : 0,
-    emittedStrictTurns: emittedAny ? Math.max(1, emittedAssistantMsg + emittedToolCalls) : 0,
-    endedWithToolCall: emittedToolCalls > 0
+    emittedStrictTurns: emittedAny ? emittedAssistantMsg + emittedToolCalls : 0,
+    endedWithToolCall: emittedAny && emittedToolCalls > 0
   };
 }
 
@@ -677,33 +547,15 @@ export function computeFingerprintSimilarity(fpA, fpB) {
 /**
  * 判断新出现的会话特征是否为 Codex 内部派出的子代理
  */
-export function detectSubagentCharacteristics(parsedPayload, body = {}, ctx = {}, explicitKey = "") {
-  const combinedSys = `${parsedPayload.instructionsText}\n${parsedPayload.firstHumanPrompt.slice(0, 400)}`;
-  const callerHint = String(ctx?.caller ?? ctx?.headers?.["x-codex-subagent"] ?? "").toLowerCase();
-  const explicitParentId = String(
-    ctx?.parentSession ??
-      ctx?.headers?.["x-parent-session-id"] ??
-      body?.metadata?.parent_session_id ??
-      body?.metadata?.parent_thread_id ??
-      ""
-  ).trim();
-
-  const hasExplicitSubagentPrompt =
-    /\byou\s+are\s+a\s+(?:[a-z_-]+\s+){0,2}(?:sub-?agent|worker\s+agent|delegated\s+agent)\b/i.test(combinedSys) ||
-    /\bsubagent_type\b|\bspawn_agent\b|<subagent\b|\bparent_thread_id\b|\bagent_role\b/i.test(combinedSys) ||
-    /子代理|作为子任务代理|由主代理派发/.test(combinedSys) ||
-    callerHint.includes("subagent");
-
-  // 无显式 session-id 的并发单轮辅助请求，才按无状态辅助调用归并；
-  // 带了全新独立 session-id 的普通对话窗口（无子代理特征），即使另一窗口正在运行也视为用户新建的独立窗口！
-  const isStatelessHelper = !explicitKey && parsedPayload.humanUserTurns <= 1;
-
+export function detectSubagentCharacteristics(parsedPayload, body = {}, ctx = {}) {
   return {
-    hasExplicitSubagentPrompt,
-    explicitParentId,
-    isStatelessHelper,
-    callerHint
+    explicitParentId: String(ctx.parentSession ?? ctx.headers?.["x-parent-session-id"] ??
+      body.metadata?.parent_session_id ?? body.metadata?.parent_thread_id ?? "").trim()
   };
+}
+
+export function classifySessionKind(prompt = "") {
+  return /^Consolidate the supplied rollo/i.test(prompt.trim()) ? "background_memory" : "conversation";
 }
 
 /**
@@ -719,21 +571,6 @@ function buildFallbackSessionKey(parsedPayload, now) {
     return `anon_${hash}`;
   }
   return `anon_${now}`;
-}
-
-/**
- * 查找当前正在活跃（请求进行中，或刚处于工具调用循环内 < 45 秒）的主会话
- */
-function findActiveParentCandidate(state, excludeId, now) {
-  const candidates = Object.values(state.sessions).filter((s) => {
-    if (!s || s.id === excludeId || s.archived) return false;
-    if (s.inFlightCount > 0) return true;
-    if (s.lastEndedWithToolCall && now - s.lastActivityAt <= 45_000) return true;
-    return false;
-  });
-  if (candidates.length === 0) return null;
-  candidates.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
-  return candidates[0];
 }
 
 function addAlertOnce(session, alert) {
@@ -752,14 +589,17 @@ function createSessionRecord(id, parsed, route, now, isHandoff) {
     id,
     shortId: id.slice(-8),
     title: sanitizeWindowTitle(parsed.firstHumanPrompt),
+    kind: classifySessionKind(parsed.firstHumanPrompt),
+    countSource: parsed.isIncremental ? "unverified" : "request_history",
     createdAt: now,
     lastActivityAt: now,
     provider: route.provider || "pirten",
+    routeSource: route.routeSource || "unknown",
     primaryModel: route.bareModel || "gpt-6.3-astra",
     isHandoffContinuation: isHandoff,
     promptFingerprint: isHandoff ? { exactHash: "", shingles: [] } : buildPromptFingerprint(parsed.firstHumanPrompt),
 
-    // 调用次数指标（上限 100 次：含正常 + 503重试 + 中断 + 子代理）
+    // 请求尝试预算：含正常请求、重试、中断与已关联子代理。
     mainCalls: 0,
     subagentCalls: 0,
     totalCalls: 0,
@@ -767,11 +607,11 @@ function createSessionRecord(id, parsed, route, now, isHandoff) {
     interruptedCalls: 0,
     inFlightCount: 0,
 
-    // 对话轮次指标（下限从严 vs 上限从紧）
-    userTurns: parsed.humanUserTurns,
-    conservativeRounds: parsed.historyConservativeRounds,
-    strictTurns: parsed.historyStrictTurns,
-    toolCallCount: parsed.toolCallItems,
+    // 可见用户消息、保守完成回合与助手/工具条目。
+    userTurns: parsed.isIncremental ? 0 : parsed.humanUserTurns,
+    conservativeRounds: parsed.isIncremental ? 0 : parsed.historyConservativeRounds,
+    strictTurns: parsed.isIncremental ? 0 : parsed.historyStrictTurns,
+    toolCallCount: parsed.isIncremental ? 0 : parsed.toolCallItems,
 
     // 上下文 Token 指标
     inputTokens: parsed.estimatedInputTokens,
@@ -780,15 +620,12 @@ function createSessionRecord(id, parsed, route, now, isHandoff) {
     lastCalibratedEstimate: 0,
     outputTokensTotal: 0,
 
-    // 反压缩追踪基线
-    peakMainItems: parsed.totalItems,
-    peakMainChars: parsed.estimatedChars,
     lastEndedWithToolCall: false,
 
     // 子代理明细表：{ [rawChildId]: { id, title, calls, firstSeenAt, lastSeenAt, autoDetected } }
     subagents: {},
 
-    // 违规与预警事件列表
+    // 本地风险与预警事件。
     alerts: [],
     notifiedKeys: [],
     archived: false
@@ -800,77 +637,40 @@ function createSessionRecord(id, parsed, route, now, isHandoff) {
  */
 export function evaluateSessionStatus(session, options = {}, now = Date.now()) {
   const opts = normalizeOptions(options);
-  const isQualified =
-    session.userTurns >= opts.minUserTurns &&
+  const isBackground = session.kind === "background_memory";
+  const countsKnown = session.countSource !== "unverified" && !session.mixedProviderHistory;
+  const meetsLocalThreshold = !isBackground && countsKnown && session.userTurns >= opts.minUserTurns &&
     session.conservativeRounds >= opts.minQualifyRounds;
-
   const missingUserTurns = Math.max(0, opts.minUserTurns - session.userTurns);
   const missingRounds = Math.max(0, opts.minQualifyRounds - session.conservativeRounds);
-
   const idleMs = Math.max(0, now - session.lastActivityAt);
-  const isIdleUnqualified =
-    !session.archived &&
-    !isQualified &&
-    session.totalCalls > 0 &&
-    session.inFlightCount === 0 &&
-    idleMs >= opts.idleRescueMinutes * 60_000;
-
-  const hasViolation = session.alerts.some((a) =>
-    ["COMPACTION_SUSPECTED", "MODEL_SWITCH", "AUTO_REVIEW_DETECTED", "SECRET_DETECTED"].includes(a.code)
-  );
-
-  const isDangerLimit =
-    session.totalCalls >= opts.dangerCalls ||
-    session.strictTurns >= opts.dangerTurns ||
-    session.inputTokens >= opts.dangerTokens;
-
-  const isWarnHandoff =
-    session.totalCalls >= opts.warnCalls ||
-    session.strictTurns >= opts.warnTurns ||
-    session.inputTokens >= opts.warnTokens;
-
+  const isRunning = session.inFlightCount > 0;
+  const needsFollowUp = !isBackground && countsKnown && !session.archived && !meetsLocalThreshold &&
+    session.totalCalls > 0 && !isRunning && idleMs >= opts.idleRescueMinutes * 60_000;
+  const hasRisk = session.alerts.some(a => a.level === "warn" || a.level === "danger");
+  const hasCriticalRisk = session.alerts.some(a => a.level === "danger");
+  const isDangerLimit = session.totalCalls >= opts.dangerCalls || (countsKnown && session.strictTurns >= opts.dangerTurns) || session.inputTokens >= opts.dangerTokens;
+  const isWarnHandoff = session.totalCalls >= opts.warnCalls || (countsKnown && session.strictTurns >= opts.warnTurns) || session.inputTokens >= opts.warnTokens;
   const handoffReasons = [];
-  if (session.totalCalls >= opts.warnCalls) {
-    handoffReasons.push(`总调用 ${session.totalCalls}/${opts.maxCalls}`);
-  }
-  if (session.strictTurns >= opts.warnTurns) {
-    handoffReasons.push(`助手+工具轮次 ${session.strictTurns}`);
-  }
-  if (session.inputTokens >= opts.warnTokens) {
-    handoffReasons.push(`上下文 ${Math.round(session.inputTokens / 1000)}K tokens`);
-  }
-
+  if (session.totalCalls >= opts.warnCalls) handoffReasons.push(`请求尝试 ${session.totalCalls}/${opts.maxCalls}`);
+  if (countsKnown && session.strictTurns >= opts.warnTurns) handoffReasons.push(`助手与工具条目 ${session.strictTurns}`);
+  if (session.inputTokens >= opts.warnTokens) handoffReasons.push(`上下文 ${Math.round(session.inputTokens / 1000)}K tokens`);
   let level = "normal";
-  let badgeText = "开发中（待满 15 轮）";
-  if (hasViolation || isDangerLimit) {
-    level = "danger";
-    badgeText = isDangerLimit ? "立即停手写 HANDOFF.md" : "存在违规风险";
-  } else if (isWarnHandoff) {
-    level = "warn";
-    badgeText = "已到 78~80 交接预警线";
-  } else if (isIdleUnqualified) {
-    level = "rescue";
-    badgeText = `未满 15 轮闲置中（差 ${missingRounds || missingUserTurns} 轮）`;
-  } else if (isQualified) {
-    level = "qualified";
-    badgeText = "已稳妥合格";
-  }
-
+  let badgeText = "尚未满足本地计数条件";
+  if (isBackground) badgeText = "后台记忆任务（按任务特征识别）";
+  else if (!countsKnown) badgeText = "历史计数待校正";
+  else if (meetsLocalThreshold) { level = "qualified"; badgeText = "达到本地计数条件"; }
+  if (!isBackground && needsFollowUp) { level = "rescue"; badgeText = `待跟进 · 缺 ${missingUserTurns} 条用户消息 / ${missingRounds} 个回合`; }
+  if (hasRisk) { level = "warn"; badgeText = "存在风险提醒"; }
+  if (isWarnHandoff) { level = "warn"; badgeText = "已到交接预警线"; }
+  if (hasCriticalRisk || isDangerLimit) { level = "danger"; badgeText = isDangerLimit ? "请收尾并写 HANDOFF.md" : "存在重要风险提醒"; }
   return {
-    level,
-    badgeText,
-    isQualified,
-    missingUserTurns,
-    missingRounds,
-    isIdleUnqualified,
-    idleMinutes: Math.floor(idleMs / 60_000),
-    isWarnHandoff,
-    isDangerLimit,
-    hasViolation,
-    handoffReasons,
-    callsPercent: Math.min(100, Math.round((session.totalCalls / opts.maxCalls) * 100)),
-    turnsPercent: Math.min(100, Math.round((session.strictTurns / opts.warnTurns) * 100)),
-    tokensPercent: Math.min(100, Math.round((session.inputTokens / opts.maxTokens) * 100))
+    level, badgeText, meetsLocalThreshold, missingUserTurns, missingRounds,
+    needsFollowUp, isRunning, idleMinutes: Math.floor(idleMs / 60_000),
+    isWarnHandoff, isDangerLimit, hasRisk, handoffReasons,
+    callsPercent: Math.min(100, Math.round(session.totalCalls / opts.maxCalls * 100)),
+    turnsPercent: Math.min(100, Math.round(session.strictTurns / opts.warnTurns * 100)),
+    tokensPercent: Math.min(100, Math.round(session.inputTokens / opts.maxTokens * 100))
   };
 }
 
@@ -886,6 +686,23 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
     return { tracked: false, requestId: null, notifications };
   }
 
+  if (!relevance.isPirtenTraffic) {
+    if (!relevance.route.provider) return { tracked: false, requestId: null, notifications };
+    const id = sessionRootForProvider(state, relevance.explicitKey, opts.providerId);
+    const session = state.sessions[id];
+    session.mixedProviderHistory = true;
+    session.countSource = "unverified";
+    const alert = {
+      code: "MODEL_SWITCH", level: "warn", title: "会话提供商发生变化",
+      dedupeKey: relevance.route.provider,
+      message: `当前请求提供商为 ${relevance.route.provider}，未计入 ${opts.providerId} 的请求统计。`,
+      timestamp: now
+    };
+    if (addAlertOnce(session, alert)) notifications.push({ key: `${id}:PROVIDER_SWITCH:${relevance.route.provider}`, level: "warn", title: alert.title, body: alert.message });
+    state.updatedAt = now;
+    return { tracked: true, requestId: null, notifications };
+  }
+
   state.updatedAt = now;
   const parsed = parseRequestPayload(body);
   const explicitKey = relevance.explicitKey;
@@ -895,6 +712,7 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
   if (relevance.isAutoReview) {
     const alertObj = {
       code: "AUTO_REVIEW_DETECTED",
+      provider: opts.providerId,
       level: "danger",
       title: "检测到禁用模型 codex-auto-review",
       message: "请在 ~/.codex/config.toml 顶层配置 approvals_reviewer = \"user\"，停用自动审批模型。",
@@ -906,60 +724,41 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
       notifications.push({
         key: "global:AUTO_REVIEW_DETECTED",
         level: "danger",
-        title: "Pirten 违规暗坑告警：codex-auto-review",
+        title: "Pirten 模型提醒：codex-auto-review",
         body: alertObj.message
       });
     }
     // 若关联了已知会话，也计入该会话调用与告警
-    const mappedRoot = state.rawToRoot[rawKey] || (state.sessions[rawKey] ? rawKey : null);
+    const mappedRoot = sessionRootForProvider(state, rawKey, opts.providerId);
     if (!mappedRoot) {
       return { tracked: true, requestId: null, notifications };
     }
   }
 
   // 2. 决定该请求归属于独立主会话还是某个活跃主会话的子代理
-  let rootSessionId = rawKey;
+  const ownId = ownSessionId(state, rawKey, opts.providerId);
+  let rootSessionId = ownId;
   let isSubagentRequest = false;
-  const isForcedSplit = opts.splitSessionIds.includes(rawKey);
-  const manualParentId = opts.mergeSessionMap[rawKey];
-
-  if (manualParentId && state.sessions[manualParentId]) {
+  const isForcedSplit = opts.splitSessionIds.includes(rawKey) || opts.splitSessionIds.includes(ownId);
+  const manualParentId = opts.mergeSessionMap[ownId] || opts.mergeSessionMap[rawKey];
+  const mappedRoot = sessionRootForProvider(state, rawKey, opts.providerId);
+  if (!isForcedSplit && manualParentId && state.sessions[manualParentId]?.provider === opts.providerId) {
     rootSessionId = manualParentId;
     isSubagentRequest = true;
-  } else if (!isForcedSplit && state.rawToRoot[rawKey] && state.rawToRoot[rawKey] !== rawKey && state.sessions[state.rawToRoot[rawKey]]) {
-    // 此前已识别为子代理；但若它后续出现了第 2 轮真人追问且无显式子代理系统词，自动升级回独立窗口
-    const subCheck = detectSubagentCharacteristics(parsed, body, ctx, explicitKey);
-    if (parsed.humanUserTurns >= 2 && !subCheck.hasExplicitSubagentPrompt && !subCheck.explicitParentId) {
-      rootSessionId = rawKey;
-      isSubagentRequest = false;
-      delete state.rawToRoot[rawKey];
-    } else {
-      rootSessionId = state.rawToRoot[rawKey];
+  } else if (!isForcedSplit && mappedRoot && mappedRoot !== ownId) {
+    rootSessionId = mappedRoot;
+    isSubagentRequest = true;
+  } else if (!isForcedSplit && !state.sessions[ownId] && opts.autoMergeSubagents) {
+    const { explicitParentId } = detectSubagentCharacteristics(parsed, body, ctx);
+    const parentRoot = sessionRootForProvider(state, explicitParentId, opts.providerId);
+    if (explicitParentId && parentRoot && parentRoot !== ownId) {
+      rootSessionId = parentRoot;
       isSubagentRequest = true;
-    }
-  } else if (!isForcedSplit && !state.sessions[rawKey] && opts.autoMergeSubagents) {
-    const subCheck = detectSubagentCharacteristics(parsed, body, ctx, explicitKey);
-    if (subCheck.explicitParentId && state.sessions[subCheck.explicitParentId]) {
-      rootSessionId = subCheck.explicitParentId;
-      isSubagentRequest = true;
-      state.rawToRoot[rawKey] = rootSessionId;
-    } else {
-      const parentCandidate = findActiveParentCandidate(state, rawKey, now);
-      if (
-        parentCandidate &&
-        (subCheck.hasExplicitSubagentPrompt || subCheck.isStatelessHelper)
-      ) {
-        rootSessionId = parentCandidate.id;
-        isSubagentRequest = true;
-        state.rawToRoot[rawKey] = rootSessionId;
-      }
     }
   }
 
   // 3. 获取或创建主会话记录
-  let isBrandNewRoot = false;
   if (!state.sessions[rootSessionId]) {
-    isBrandNewRoot = true;
     const isHandoff = isHandoffContinuationPrompt(parsed.firstHumanPrompt);
     state.sessions[rootSessionId] = createSessionRecord(
       rootSessionId,
@@ -968,10 +767,11 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
       now,
       isHandoff
     );
-    state.rawToRoot[rootSessionId] = rootSessionId;
+    state.sessions[rootSessionId].clientSessionId = rawKey;
+    setSessionMapping(state, rootSessionId, rootSessionId, opts.providerId);
 
     // 检查多 Agent 重复题目派发（规则 2，自动豁免 HANDOFF.md 交接续接）
-    if (!isHandoff && state.sessions[rootSessionId].promptFingerprint.exactHash) {
+    if (!isHandoff && state.sessions[rootSessionId].kind === "conversation" && state.sessions[rootSessionId].promptFingerprint.exactHash) {
       for (const other of Object.values(state.sessions)) {
         if (other.id === rootSessionId) continue;
         if (now - other.createdAt > 24 * 3600_000) continue;
@@ -1001,21 +801,19 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
   }
 
   const session = state.sessions[rootSessionId];
+  setSessionMapping(state, rawKey, rootSessionId, opts.providerId);
   session.lastActivityAt = now;
-  if (opts.archivedSessions.includes(rootSessionId)) {
-    session.archived = false;
-  }
-
   // 4. 处理同一会话此前尚未收到 onResponse 就被客户端中断并发起新请求的情况
   for (const [reqId, flight] of Object.entries(state.inFlightRequests)) {
-    if (flight.rawKey === rawKey && !flight.isSubagent) {
+    if (flight.rawKey === rawKey && flight.provider === opts.providerId) {
       session.interruptedCalls += 1;
+      if (session.subagents[rawKey]) session.subagents[rawKey].interruptedCalls = (session.subagents[rawKey].interruptedCalls || 0) + 1;
       session.inFlightCount = Math.max(0, session.inFlightCount - 1);
       delete state.inFlightRequests[reqId];
     }
   }
 
-  // 5. 累加 100 次上限调用计数（在 onRequest 即刻计入，确保 503 重试、中断、子代理零漏算）
+  // 请求开始时登记尝试，供交接预警使用。
   session.totalCalls += 1;
   session.inFlightCount += 1;
 
@@ -1031,60 +829,72 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
       calls: (prevSub?.calls ?? 0) + 1,
       firstSeenAt: prevSub?.firstSeenAt ?? now,
       lastSeenAt: now,
-      manualMerged: Boolean(manualParentId)
+      manualMerged: Boolean(manualParentId),
+      parentId: manualParentId || detectSubagentCharacteristics(parsed, body, ctx).explicitParentId || prevSub?.parentId || rootSessionId,
+      retryOrErrorCalls: prevSub?.retryOrErrorCalls || 0,
+      interruptedCalls: prevSub?.interruptedCalls || 0,
+      userTurns: parsed.humanUserTurns, conservativeRounds: parsed.historyConservativeRounds,
+      strictTurns: parsed.historyStrictTurns, toolCallCount: parsed.toolCallItems,
+      inputTokens: Math.max(prevSub?.inputTokens || 0, parsed.estimatedInputTokens),
+      outputTokensTotal: prevSub?.outputTokensTotal || 0
     };
   } else {
     session.mainCalls += 1;
-    if ((session.title === "未命名会话" || !session.title) && parsed.firstHumanPrompt) {
+    session.lastRequestShape = {
+      protocol: Array.isArray(body.messages) ? "chat" : "responses",
+      items: parsed.totalItems,
+      rawUserItems: parsed.rawUserItems,
+      userMessages: parsed.humanUserTurns,
+      assistantItems: parsed.assistantMessages,
+      toolCalls: parsed.toolCallItems,
+      toolOutputs: parsed.toolOutputItems,
+      incremental: parsed.isIncremental
+    };
+    if (!parsed.isIncremental && parsed.firstHumanPrompt) {
       session.title = sanitizeWindowTitle(parsed.firstHumanPrompt);
+      session.kind = classifySessionKind(parsed.firstHumanPrompt);
     }
 
-    // 更新主线程轮次（取最大值保证单调不退，但同时做压缩缩水检测）
-    if (!isBrandNewRoot) {
-      const shrankItems =
-        session.peakMainItems >= 6 &&
-        parsed.totalItems > 0 &&
-        parsed.totalItems < session.peakMainItems - 1;
-      const shrankChars =
-        session.peakMainChars >= 12_000 &&
-        parsed.estimatedChars > 0 &&
-        parsed.estimatedChars < session.peakMainChars * 0.72;
-
-      if (parsed.hasCompactionMarker || shrankItems || shrankChars) {
-        const added = addAlertOnce(session, {
-          code: "COMPACTION_SUSPECTED",
-          level: "danger",
-          title: "疑似触发上下文压缩 (/compact)",
-          message: parsed.hasCompactionMarker
-            ? "请求中检测到上下文压缩标记，违反规则第 3 条（不压缩上下文）。"
-            : `主会话历史从 ${session.peakMainItems} 条 / ${Math.round(session.peakMainChars / 1000)}K 字符骤降至 ${parsed.totalItems} 条 / ${Math.round(parsed.estimatedChars / 1000)}K 字符，疑似发生自动压缩。`,
-          timestamp: now
-        });
-        if (added) {
-          notifications.push({
-            key: `${rootSessionId}:COMPACTION_SUSPECTED`,
-            level: "danger",
-            title: "Pirten 违规告警：上下文疑似被压缩",
-            body: `窗口「${session.title}」历史上下文大幅缩水，请检查是否误触压缩！`
-          });
-        }
-      }
-    } else if (parsed.hasCompactionMarker) {
-      addAlertOnce(session, {
-        code: "COMPACTION_SUSPECTED",
-        level: "danger",
-        title: "疑似触发上下文压缩 (/compact)",
-        message: "请求中检测到上下文压缩标记，违反规则第 3 条。",
+    if (parsed.compactionEvidence) {
+      const structured = parsed.compactionEvidence === "structured";
+      const alert = {
+        code: structured ? "COMPACTION_OBSERVED" : "COMPACTION_REQUESTED",
+        level: "warn",
+        title: structured ? "检测到压缩条目" : "检测到压缩指令",
+        message: structured
+          ? "客户端提交了结构化 compaction 条目，请核对客户端的压缩操作。"
+          : "用户输入包含独立的 /compact 指令，请核对客户端操作。",
         timestamp: now
-      });
+      };
+      if (addAlertOnce(session, alert)) {
+        notifications.push({ key: `${rootSessionId}:${alert.code}`, level: "warn", title: alert.title, body: alert.message });
+      }
     }
 
-    session.peakMainItems = Math.max(session.peakMainItems, parsed.totalItems);
-    session.peakMainChars = Math.max(session.peakMainChars, parsed.estimatedChars);
-    session.userTurns = Math.max(session.userTurns, parsed.humanUserTurns);
-    session.conservativeRounds = Math.max(session.conservativeRounds, parsed.historyConservativeRounds);
-    session.strictTurns = Math.max(session.strictTurns, parsed.historyStrictTurns);
-    session.toolCallCount = Math.max(session.toolCallCount, parsed.toolCallItems);
+    // 完整请求重新校准当前可见历史，增量请求在已知历史上累计。
+    if (!parsed.isIncremental) {
+      session.incrementalBase = null;
+      session.userTurns = parsed.humanUserTurns;
+      session.conservativeRounds = parsed.historyConservativeRounds;
+      session.strictTurns = parsed.historyStrictTurns;
+      session.toolCallCount = parsed.toolCallItems;
+      session.countSource = session.mixedProviderHistory ? "unverified" : "request_history";
+    } else {
+      if (session.incrementalBase?.responseId !== body.previous_response_id) {
+        session.incrementalBase = {
+          responseId: body.previous_response_id,
+          userTurns: session.userTurns,
+          conservativeRounds: session.conservativeRounds,
+          strictTurns: session.strictTurns,
+          toolCallCount: session.toolCallCount
+        };
+      }
+      const base = session.incrementalBase;
+      session.userTurns = base.userTurns + parsed.humanUserTurns;
+      session.conservativeRounds = base.conservativeRounds + parsed.historyConservativeRounds;
+      session.strictTurns = base.strictTurns + parsed.historyStrictTurns;
+      session.toolCallCount = base.toolCallCount + parsed.toolCallItems;
+    }
 
     // 校准或更新输入上下文 Token
     if (session.lastActualInputTokens > 0 && session.lastCalibratedEstimate > 0) {
@@ -1114,14 +924,14 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
       level: "danger",
       dedupeKey: relevance.route.rawModel,
       title: "会话中途切换了非目标模型",
-      message: `检测到模型「${relevance.route.rawModel}」（目标模型为 ${opts.targetModel}），违反规则第 3 条。`,
+      message: `检测到模型「${relevance.route.rawModel}」（目标模型为 ${opts.targetModel}），请核对会话路由。`,
       timestamp: now
     });
     if (added) {
       notifications.push({
         key: `${rootSessionId}:MODEL_SWITCH:${relevance.route.rawModel}`,
         level: "danger",
-        title: "Pirten 违规告警：中途切换模型",
+        title: "Pirten 路由变化提醒",
         body: `窗口「${session.title}」请求了模型 ${relevance.route.rawModel}！`
       });
     }
@@ -1153,13 +963,15 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
   state.inFlightRequests[requestId] = {
     requestId,
     rootSessionId,
+    provider: opts.providerId,
     rawKey,
     isSubagent: isSubagentRequest,
     startedAt: now,
     estimatedInputTokens: parsed.estimatedInputTokens,
-    historyConservativeRounds: parsed.historyConservativeRounds,
-    historyStrictTurns: parsed.historyStrictTurns,
-    historyToolCalls: parsed.toolCallItems
+    mainSequence: session.mainCalls,
+    historyConservativeRounds: parsed.isIncremental ? session.conservativeRounds : parsed.historyConservativeRounds,
+    historyStrictTurns: parsed.isIncremental ? session.strictTurns : parsed.historyStrictTurns,
+    historyToolCalls: parsed.isIncremental ? session.toolCallCount : parsed.toolCallItems
   };
 
   // 9. 检查是否触发 78~80 交接预警或 88+ 紧急红线通知
@@ -1190,10 +1002,12 @@ export function recordGatewayResponse(
 
   // 匹配对应的在途请求
   let flight = explicitRequestId ? state.inFlightRequests[explicitRequestId] : null;
+  if (explicitRequestId && !flight) return { tracked: false, notifications };
   if (!flight) {
     const explicitKey = extractExplicitSessionKey({}, ctx);
+    if (!explicitKey) return { tracked: false, notifications };
     const matching = Object.values(state.inFlightRequests)
-      .filter((f) => (explicitKey ? f.rawKey === explicitKey : true))
+      .filter((f) => f.rawKey === explicitKey)
       .sort((a, b) => b.startedAt - a.startedAt);
     flight = matching[0] ?? null;
   }
@@ -1216,12 +1030,13 @@ export function recordGatewayResponse(
 
   if (parsedReply.isError) {
     session.retryOrErrorCalls += 1;
+    if (flight.isSubagent && session.subagents[flight.rawKey]) session.subagents[flight.rawKey].retryOrErrorCalls = (session.subagents[flight.rawKey].retryOrErrorCalls || 0) + 1;
     if (parsedReply.is503) {
       addAlertOnce(session, {
         code: "UPSTREAM_503",
         level: "info",
         dedupeKey: `503_${session.retryOrErrorCalls}`,
-        title: "上游返回 503（已计入 100 次调用总额）",
+        title: "上游返回 503（已计入请求尝试）",
         message: `已发生 ${session.retryOrErrorCalls} 次异常/503 调用，请注意预留收尾余量。`,
         timestamp: now
       });
@@ -1232,7 +1047,7 @@ export function recordGatewayResponse(
 
   session.outputTokensTotal += parsedReply.actualOutputTokens;
 
-  if (!flight.isSubagent) {
+  if (!flight.isSubagent && flight.mainSequence === session.mainCalls) {
     // 主会话真实 Token 校准
     if (parsedReply.actualInputTokens > 0) {
       session.lastActualInputTokens = parsedReply.actualInputTokens;
@@ -1256,6 +1071,14 @@ export function recordGatewayResponse(
     );
     session.lastEndedWithToolCall = parsedReply.endedWithToolCall;
   }
+  if (flight.isSubagent && session.subagents[flight.rawKey]) {
+    const sub = session.subagents[flight.rawKey];
+    sub.conservativeRounds = flight.historyConservativeRounds + parsedReply.emittedConservativeRound;
+    sub.strictTurns = flight.historyStrictTurns + parsedReply.emittedStrictTurns;
+    sub.toolCallCount = flight.historyToolCalls + parsedReply.emittedToolCalls;
+    sub.outputTokensTotal = (sub.outputTokensTotal || 0) + parsedReply.actualOutputTokens;
+    sub.inputTokens = Math.max(sub.inputTokens || 0, parsedReply.actualInputTokens);
+  }
 
   collectThresholdNotifications(session, opts, now, notifications);
 
@@ -1274,7 +1097,7 @@ function collectThresholdNotifications(session, opts, now, notifications) {
     notifications.push({
       key: `${session.id}:LIMIT_DANGER`,
       level: "danger",
-      title: "🔴 Pirten 紧急停手警告：逼近 100 次/250K 硬上限！",
+      title: `🔴 Pirten 交接提醒：接近 ${opts.maxCalls} 次/${Math.round(opts.maxTokens / 1000)}K 参考上限`,
       body: `窗口「${session.title}」当前 ${evalResult.handoffReasons.join("，")}，请立即停止新任务并写 HANDOFF.md！`
     });
   } else if (evalResult.isWarnHandoff && !session.notifiedKeys.includes("HANDOFF_WARN")) {
@@ -1282,9 +1105,20 @@ function collectThresholdNotifications(session, opts, now, notifications) {
     notifications.push({
       key: `${session.id}:HANDOFF_WARN`,
       level: "warn",
-      title: "🟡 Pirten 交接预警：已达 78~80 安全交接点",
+      title: "🟡 Pirten 交接预警：已达到配置的提醒线",
       body: `窗口「${session.title}」已达 ${evalResult.handoffReasons.join("，")}，可点击监控台一键复制 HANDOFF.md 收尾指令。`
     });
+  }
+}
+
+function transferPendingRequests(state, from, to, shouldMove) {
+  for (const flight of Object.values(state.inFlightRequests)) {
+    if (flight.rootSessionId !== from.id || !shouldMove(flight)) continue;
+    flight.rootSessionId = to.id;
+    flight.isSubagent = flight.rawKey !== (to.clientSessionId || to.id);
+    if (!flight.isSubagent) flight.mainSequence = to.mainCalls;
+    from.inFlightCount = Math.max(0, from.inFlightCount - 1);
+    to.inFlightCount++;
   }
 }
 
@@ -1297,7 +1131,7 @@ export function applyUserOptionMutations(state, rawOptions = {}, now = Date.now(
   // 1. 按时间戳清空历史
   if (opts.clearBeforeTimestamp > 0) {
     for (const [id, session] of Object.entries(state.sessions)) {
-      if (session.lastActivityAt <= opts.clearBeforeTimestamp && session.inFlightCount === 0) {
+      if (session.provider === opts.providerId && session.lastActivityAt <= opts.clearBeforeTimestamp && session.inFlightCount === 0) {
         delete state.sessions[id];
       }
     }
@@ -1306,7 +1140,7 @@ export function applyUserOptionMutations(state, rawOptions = {}, now = Date.now(
         delete state.rawToRoot[rawId];
       }
     }
-    state.globalAlerts = state.globalAlerts.filter((a) => a.timestamp > opts.clearBeforeTimestamp);
+    state.globalAlerts = state.globalAlerts.filter((a) => a.provider !== opts.providerId || a.timestamp > opts.clearBeforeTimestamp);
   }
 
   // 2. 同步归档标记
@@ -1315,71 +1149,85 @@ export function applyUserOptionMutations(state, rawOptions = {}, now = Date.now(
     session.archived = archivedSet.has(session.id);
   }
 
-  // 3. 处理用户在面板点击「拆分为独立窗口」的子代理
+  // 拆分一个子代理时，其下级代理与在途请求一起转移。
   for (const childId of opts.splitSessionIds) {
-    const parentId = state.rawToRoot[childId];
-    if (parentId && parentId !== childId && state.sessions[parentId]?.subagents?.[childId]) {
-      const subInfo = state.sessions[parentId].subagents[childId];
-      const parent = state.sessions[parentId];
-      parent.subagentCalls = Math.max(0, parent.subagentCalls - subInfo.calls);
-      parent.totalCalls = Math.max(parent.mainCalls, parent.totalCalls - subInfo.calls);
-      delete parent.subagents[childId];
-
-      if (!state.sessions[childId]) {
-        const promoted = createSessionRecord(
-          childId,
-          {
-            firstHumanPrompt: subInfo.title,
-            humanUserTurns: 1,
-            historyConservativeRounds: subInfo.calls,
-            historyStrictTurns: subInfo.calls,
-            toolCallItems: 0,
-            estimatedInputTokens: 0,
-            totalItems: 1,
-            estimatedChars: 0
-          },
-          { provider: parent.provider, bareModel: parent.primaryModel },
-          subInfo.firstSeenAt || now,
-          false
-        );
-        promoted.mainCalls = subInfo.calls;
-        promoted.totalCalls = subInfo.calls;
-        promoted.lastActivityAt = subInfo.lastSeenAt || now;
-        state.sessions[childId] = promoted;
+    const parentId = sessionRootForProvider(state, childId, opts.providerId);
+    const parent = state.sessions[parentId];
+    const childInfo = parent?.subagents?.[childId];
+    if (!parent || parent.provider !== opts.providerId || parentId === childId || !childInfo) continue;
+    const branch = new Set([childId]);
+    let expanded = true;
+    while (expanded) {
+      expanded = false;
+      for (const sub of Object.values(parent.subagents)) {
+        if (!branch.has(sub.id) && branch.has(sub.parentId)) { branch.add(sub.id); expanded = true; }
       }
-      state.rawToRoot[childId] = childId;
     }
+    const promotedId = ownSessionId(state, childId, opts.providerId);
+    const promoted = createSessionRecord(promotedId, {
+      firstHumanPrompt: childInfo.title,
+      humanUserTurns: childInfo.userTurns || 0,
+      historyConservativeRounds: childInfo.conservativeRounds || 0,
+      historyStrictTurns: childInfo.strictTurns || 0,
+      toolCallItems: childInfo.toolCallCount || 0,
+      estimatedInputTokens: childInfo.inputTokens || 0,
+      totalItems: 0, estimatedChars: 0
+    }, { provider: parent.provider, bareModel: parent.primaryModel }, childInfo.firstSeenAt || now, false);
+    promoted.countSource = childInfo.conservativeRounds === undefined ? "unverified" : "request_history";
+    promoted.clientSessionId = childId;
+    promoted.mainCalls = childInfo.calls;
+    promoted.archived = archivedSet.has(childId);
+    promoted.lastActivityAt = childInfo.lastSeenAt;
+    for (const id of branch) {
+      const sub = parent.subagents[id];
+      promoted.totalCalls += sub.calls;
+      promoted.retryOrErrorCalls += sub.retryOrErrorCalls || 0;
+      promoted.interruptedCalls += sub.interruptedCalls || 0;
+      promoted.outputTokensTotal += sub.outputTokensTotal || 0;
+      if (id !== childId) { promoted.subagents[id] = sub; promoted.subagentCalls += sub.calls; }
+      setSessionMapping(state, id, promotedId, opts.providerId);
+      delete parent.subagents[id];
+    }
+    parent.totalCalls = Math.max(parent.mainCalls, parent.totalCalls - promoted.totalCalls);
+    parent.subagentCalls = Math.max(0, parent.subagentCalls - promoted.totalCalls);
+    parent.retryOrErrorCalls = Math.max(0, parent.retryOrErrorCalls - promoted.retryOrErrorCalls);
+    parent.interruptedCalls = Math.max(0, parent.interruptedCalls - promoted.interruptedCalls);
+    parent.outputTokensTotal = Math.max(0, parent.outputTokensTotal - promoted.outputTokensTotal);
+    state.sessions[promotedId] = promoted;
+    transferPendingRequests(state, parent, promoted, flight => branch.has(flight.rawKey));
   }
 
-  // 4. 处理用户在面板点击「手动归并入主窗口」的独立会话
   for (const [childId, targetParentId] of Object.entries(opts.mergeSessionMap)) {
-    if (
-      childId !== targetParentId &&
-      state.sessions[childId] &&
-      state.sessions[targetParentId] &&
-      !opts.splitSessionIds.includes(childId)
-    ) {
-      const child = state.sessions[childId];
-      const parent = state.sessions[targetParentId];
-      parent.subagentCalls += child.totalCalls;
-      parent.totalCalls += child.totalCalls;
-      parent.subagents[childId] = {
-        id: childId,
-        shortId: child.shortId,
-        title: child.title,
-        calls: child.totalCalls,
-        firstSeenAt: child.createdAt,
-        lastSeenAt: child.lastActivityAt,
-        manualMerged: true
-      };
-      // 若该被合并窗口自己还挂着子代理，一并转入目标主窗口
-      for (const [grandId, grandSub] of Object.entries(child.subagents || {})) {
-        parent.subagents[grandId] = grandSub;
-        state.rawToRoot[grandId] = targetParentId;
-      }
-      state.rawToRoot[childId] = targetParentId;
-      delete state.sessions[childId];
+    const child = state.sessions[childId];
+    const parent = state.sessions[targetParentId];
+    if (!child || !parent || childId === targetParentId || opts.splitSessionIds.includes(childId) ||
+      child.provider !== parent.provider || parent.provider !== opts.providerId) continue;
+    parent.subagentCalls += child.totalCalls;
+    parent.totalCalls += child.totalCalls;
+    parent.retryOrErrorCalls += child.retryOrErrorCalls;
+    parent.interruptedCalls += child.interruptedCalls;
+    parent.outputTokensTotal += child.outputTokensTotal;
+    const descendants = Object.values(child.subagents || {});
+    const total = key => descendants.reduce((sum, sub) => sum + (sub[key] || 0), 0);
+    const childKey = child.clientSessionId || childId;
+    parent.subagents[childKey] = {
+      id: childKey, shortId: child.shortId, title: child.title,
+      parentId: targetParentId, calls: child.mainCalls,
+      firstSeenAt: child.createdAt, lastSeenAt: child.lastActivityAt,
+      manualMerged: true, userTurns: child.userTurns,
+      conservativeRounds: child.conservativeRounds, strictTurns: child.strictTurns,
+      toolCallCount: child.toolCallCount, inputTokens: child.inputTokens,
+      retryOrErrorCalls: Math.max(0, child.retryOrErrorCalls - total("retryOrErrorCalls")),
+      interruptedCalls: Math.max(0, child.interruptedCalls - total("interruptedCalls")),
+      outputTokensTotal: Math.max(0, child.outputTokensTotal - total("outputTokensTotal"))
+    };
+    for (const sub of descendants) {
+      parent.subagents[sub.id] = { ...sub, parentId: sub.parentId || childKey };
+      setSessionMapping(state, sub.id, targetParentId, opts.providerId);
     }
+    setSessionMapping(state, childKey, targetParentId, opts.providerId);
+    transferPendingRequests(state, child, parent, () => true);
+    delete state.sessions[childId];
   }
 
   state.updatedAt = now;
@@ -1400,10 +1248,15 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
       return {
         id: session.id,
         shortId: session.shortId,
+        clientSessionId: session.clientSessionId || session.id,
         title: session.title,
+        kind: session.kind || classifySessionKind(session.title),
+        countSource: session.countSource || "unverified",
+        mixedProviderHistory: Boolean(session.mixedProviderHistory),
         createdAt: session.createdAt,
         lastActivityAt: session.lastActivityAt,
         provider: session.provider,
+        routeSource: session.routeSource || "legacy",
         primaryModel: session.primaryModel,
         isHandoffContinuation: session.isHandoffContinuation,
         mainCalls: session.mainCalls,
@@ -1427,24 +1280,15 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
     })
     .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
 
-  const todaySessions = allSessions.filter((s) => s.createdAt >= todayStartMs || s.lastActivityAt >= todayStartMs);
-  const todayQualified = todaySessions.filter((s) => s.status.isQualified && !s.status.hasViolation).length;
-  const todayFinishedOrIdle = todaySessions.filter(
-    (s) => s.archived || s.status.isQualified || s.status.isIdleUnqualified || s.status.hasViolation
-  );
-  const complianceRate =
-    todayFinishedOrIdle.length > 0
-      ? Math.round((todayQualified / todayFinishedOrIdle.length) * 100)
-      : todaySessions.length > 0
-        ? 100
-        : 100;
-
-  const activeSessions = allSessions.filter((s) => !s.archived);
-  const archivedSessions = allSessions.filter((s) => s.archived);
-  const rescueSessions = activeSessions.filter((s) => s.status.isIdleUnqualified);
-  const alertSessionsCount = activeSessions.filter(
-    (s) => s.status.isWarnHandoff || s.status.isDangerLimit || s.status.hasViolation
-  ).length;
+  const scopedSessions = allSessions.filter(s => s.provider === opts.providerId);
+  const conversations = scopedSessions.filter(s => s.kind !== "background_memory");
+  const todaySessions = conversations.filter(s => s.createdAt >= todayStartMs || s.lastActivityAt >= todayStartMs);
+  const todayReady = todaySessions.filter(s => s.status.meetsLocalThreshold).length;
+  const activeSessions = conversations.filter(s => !s.archived);
+  const backgroundSessions = scopedSessions.filter(s => s.kind === "background_memory" && !s.archived);
+  const archivedSessions = scopedSessions.filter(s => s.archived);
+  const rescueSessions = activeSessions.filter(s => s.status.needsFollowUp);
+  const alertSessionsCount = activeSessions.filter(s => s.status.isWarnHandoff || s.status.hasRisk).length;
 
   return {
     generatedAt: now,
@@ -1465,17 +1309,21 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
       desktopNotifications: opts.desktopNotifications,
       autoMergeSubagents: opts.autoMergeSubagents
     },
-    globalAlerts: (state.globalAlerts || []).slice().sort((a, b) => b.timestamp - a.timestamp),
+    sessions: allSessions,
+    allGlobalAlerts: state.globalAlerts || [],
+    globalAlerts: (state.globalAlerts || []).filter(a => a.provider === opts.providerId).sort((a, b) => b.timestamp - a.timestamp),
     summary: {
       todayTotal: todaySessions.length,
-      todayQualified,
-      complianceRate,
+      todayReady,
+      runningCount: activeSessions.filter(s => s.status.isRunning).length,
+      backgroundCount: backgroundSessions.length,
       rescueCount: rescueSessions.length,
       alertCount: alertSessionsCount,
       activeCount: activeSessions.length,
       archivedCount: archivedSessions.length
     },
     activeSessions,
+    backgroundSessions,
     archivedSessions
   };
 }

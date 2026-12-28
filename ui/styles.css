@@ -512,9 +512,15 @@ body {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  max-width: 100%;
 }
 
-/* 核心标志性视觉件：双边界安全航道尺 (0 -> 15合格 -> 78交接 -> 100上限) */
+.session-actions .field-input {
+  width: min(340px, 100%);
+  min-width: 0;
+}
+
+/* 请求预算与交接余量 */
 .envelope-box {
   margin-top: 12px;
   padding: 10px 12px;

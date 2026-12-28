@@ -100,6 +100,7 @@ function fireOsNotification(title, body) {
         ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
         { detached: true, stdio: "ignore", windowsHide: true }
       );
+      child.on("error", () => {});
       child.unref();
       const timer = setTimeout(() => {
         try {
@@ -117,12 +118,14 @@ function fireOsNotification(title, body) {
         ["-e", `display notification "${safeBody}" with title "${safeTitle}"`],
         { detached: true, stdio: "ignore" }
       );
+      child.on("error", () => {});
       child.unref();
     } else if (process.platform === "linux") {
       const child = spawn("notify-send", [String(title), String(body)], {
         detached: true,
         stdio: "ignore"
       });
+      child.on("error", () => {});
       child.unref();
     }
   } catch {

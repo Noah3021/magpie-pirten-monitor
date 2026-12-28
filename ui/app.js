@@ -5,7 +5,7 @@
 (function () {
   const UI = window.PirtenSharedUI;
   let rawSnapshot = window.__PIRTEN_LIVE_STATE__ || null;
-  let userOptions = Object.assign({}, UI.DEFAULT_OPTS);
+  let userOptions = {};
   let toastTimer = null;
 
   function el(id) {
@@ -74,21 +74,21 @@
     }
 
     const rescueList = vm.activeSessions.filter(function (s) {
-      return s.status.isIdleUnqualified;
+      return s.status.needsFollowUp;
     });
     if (rescueList.length > 0) {
       const b = document.createElement("div");
       b.className = "banner";
       const title = document.createElement("span");
       title.className = "banner-title";
-      title.textContent = "发现 " + rescueList.length + " 个未满 15 轮的闲置半截窗口：";
+      title.textContent = "有 " + rescueList.length + " 个尚未满足本地计数条件的闲置会话：";
       const names = rescueList
         .map(function (s) {
           return "「" + s.title + "」（当前 " + s.conservativeRounds + "/" + vm.options.minQualifyRounds + " 回合）";
         })
         .join("、");
       const msg = document.createElement("span");
-      msg.textContent = names + " —— 直接弃用会记为未通过拉低通过率，建议切回对应窗口继续开发补满合格线。";
+      msg.textContent = names + " —— 如任务尚未完成，可继续开发并反馈验证结果；避免机械重复提问。";
       b.appendChild(title);
       b.appendChild(msg);
       container.appendChild(b);
@@ -137,12 +137,12 @@
 
     const meta = document.createElement("div");
     meta.className = "session-meta";
-    const activeStateText = session.inFlightCount > 0 ? "请求进行中 · " : "";
+    const activeStateText = session.inFlightCount > 0 ? "等待响应 · " : "当前无待响应请求 · ";
     meta.textContent =
       activeStateText +
       "最后活跃：" +
       UI.formatRelativeTime(session.lastActivityAt) +
-      " · 模型：" +
+      " · 提供商：" + session.provider + " · 模型：" +
       (session.primaryModel || opts.targetModel);
     left.appendChild(meta);
 
@@ -161,34 +161,43 @@
       actions.appendChild(copyHoBtn);
     }
 
-    // 若当前还有其他活跃主窗口，且本窗口用户轮数 <= 1，提供「归并为上一主窗口的子代理」手动兜底按钮
-    const otherParents = allActiveSessions.filter(function (cand) {
-      return cand.id !== session.id;
-    });
-    if (otherParents.length > 0 && session.userTurns <= 1) {
-      const targetParent = otherParents[0];
+    const otherParents = allActiveSessions.filter(cand => cand.id !== session.id && cand.kind !== "background_memory");
+    if (session.kind !== "background_memory" && otherParents.length > 0) {
+      const parentSelect = document.createElement("select");
+      parentSelect.className = "field-input";
+      parentSelect.setAttribute("aria-label", "选择已确认的父会话");
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "选择已确认的父会话";
+      parentSelect.appendChild(placeholder);
+      for (const parent of otherParents) {
+        const option = document.createElement("option");
+        option.value = parent.id;
+        option.textContent = "#" + parent.shortId + " " + parent.title;
+        parentSelect.appendChild(option);
+      }
       const mergeBtn = document.createElement("button");
       mergeBtn.type = "button";
       mergeBtn.className = "btn btn-small";
-      mergeBtn.textContent = "归并为 #" + (targetParent.shortId || targetParent.id.slice(-6)) + " 的子代理";
-      mergeBtn.addEventListener("click", function () {
+      mergeBtn.textContent = "归并本地统计";
+      mergeBtn.disabled = true;
+      parentSelect.addEventListener("change", function () { mergeBtn.disabled = !parentSelect.value; });
+      mergeBtn.addEventListener("click", async function () {
+        if (!parentSelect.value) return;
         const nextMap = Object.assign({}, userOptions.mergeSessionMap || {});
-        nextMap[session.id] = targetParent.id;
-        const nextSplits = (userOptions.splitSessionIds || []).filter(function (id) {
-          return id !== session.id;
-        });
-        persistOptionsAndRender({
-          mergeSessionMap: nextMap,
-          splitSessionIds: nextSplits
-        });
+        nextMap[session.id] = parentSelect.value;
+        await persistOptionsAndRender({ mergeSessionMap: nextMap, splitSessionIds: (userOptions.splitSessionIds || []).filter(id => id !== session.id) });
+        el("copyToast").textContent = "归并设置已保存，下一次网关请求时应用；不改变 Pirten 会话";
+        el("copyToast").classList.remove("hidden");
       });
+      actions.appendChild(parentSelect);
       actions.appendChild(mergeBtn);
     }
 
     const archiveBtn = document.createElement("button");
     archiveBtn.type = "button";
     archiveBtn.className = "btn btn-small";
-    archiveBtn.textContent = "标记已交接归档";
+    archiveBtn.textContent = "归档本地记录";
     archiveBtn.addEventListener("click", function () {
       const nextArchived = Array.from(new Set([].concat(userOptions.archivedSessions || [], [session.id])));
       persistOptionsAndRender({ archivedSessions: nextArchived });
@@ -200,7 +209,7 @@
     card.appendChild(head);
 
     // 2. 双边界安全航道尺（以最接近上限的主控指标绘制位置）
-    const envelopeProgress = Math.max(session.totalCalls, session.strictTurns);
+    const envelopeProgress = session.totalCalls;
     const envelopeBox = document.createElement("div");
     envelopeBox.className = "envelope-box";
 
@@ -209,18 +218,18 @@
     const envTitle = document.createElement("span");
     envTitle.className = "envelope-title";
     envTitle.textContent =
-      "会话航道位置：" +
+      "请求预算参考：" +
       envelopeProgress +
       " / " +
       opts.maxCalls +
-      "（15 合格线 — " +
+      "（交接预警 " +
       opts.warnCalls +
-      " 交接预警线 — " +
+      " — " +
       opts.maxCalls +
-      " 硬上限）";
+      " 请求预算）";
     const envLegend = document.createElement("span");
     envLegend.className = "envelope-legend";
-    envLegend.textContent = "绿色带为合格安全开发区 · 琥珀带为写 HANDOFF.md 收尾区";
+    envLegend.textContent = "按请求尝试数预留交接余量，未抵扣上游免计费请求";
     envHeader.appendChild(envTitle);
     envHeader.appendChild(envLegend);
     envelopeBox.appendChild(envHeader);
@@ -228,8 +237,8 @@
     envelopeBox.appendChild(
       UI.buildFlightEnvelopeSvg(
         envelopeProgress,
-        opts.minQualifyRounds,
         opts.warnCalls,
+        opts.dangerCalls,
         opts.maxCalls,
         st.level
       )
@@ -248,13 +257,13 @@
         ? "danger"
         : session.totalCalls >= opts.warnCalls
           ? "warn"
-          : st.isQualified
+          : st.meetsLocalThreshold
             ? "qualified"
             : "normal";
     callCell.innerHTML = "";
     const callHead = document.createElement("div");
     callHead.className = "metric-head";
-    callHead.textContent = "累计 API 总调用（上限 " + opts.maxCalls + " 次）";
+    callHead.textContent = "累计请求尝试（预算 " + opts.maxCalls + " 次）";
     const callMain = document.createElement("div");
     callMain.className = "metric-main";
     callMain.textContent = session.totalCalls + " / " + opts.maxCalls + " 次";
@@ -281,38 +290,48 @@
         ? "danger"
         : session.strictTurns >= opts.warnTurns
           ? "warn"
-          : st.isQualified
+          : st.meetsLocalThreshold
             ? "qualified"
             : "normal";
     const roundHead = document.createElement("div");
     roundHead.className = "metric-head";
-    roundHead.textContent = "合格进度（从严）& 交接轮次（从紧）";
+    roundHead.textContent = "本地可见消息与完成回合";
     const roundMain = document.createElement("div");
     roundMain.className = "metric-main";
     roundMain.textContent =
-      "用户 " +
+      "用户消息 " +
       session.userTurns +
       "/" +
       opts.minUserTurns +
-      " 轮 · 保守 " +
+      " 条 · 完成 " +
       session.conservativeRounds +
       "/" +
       opts.minQualifyRounds +
       " 回合";
+    if (session.kind === "background_memory") {
+      roundMain.textContent = session.countSource === "unverified" ? "历史消息与回合待核对" : "任务消息 " + session.userTurns + " 条 · 完成 " + session.conservativeRounds + " 回合";
+    } else if (session.countSource === "unverified") {
+      roundMain.textContent = "历史计数待校正";
+    }
     const roundSub = document.createElement("div");
     roundSub.className = "metric-sub";
     roundSub.textContent =
-      "助手+工具从紧计次：" +
+      "助手与工具条目：" +
       session.strictTurns +
       "/" +
       opts.warnTurns +
       "（工具调用 " +
       session.toolCallCount +
       " 次）";
+    if (session.countSource === "unverified") roundSub.textContent = "缺少按当前提供商区分的完整消息记录";
     roundCell.appendChild(roundHead);
     roundCell.appendChild(roundMain);
     roundCell.appendChild(roundSub);
-    roundCell.appendChild(UI.buildMiniMeterSvg(session.strictTurns, opts.warnTurns, roundLevel));
+    const countNote = document.createElement("div");
+    countNote.className = "metric-sub";
+    countNote.textContent = session.countSource === "client_history" ? "来源：客户端记录" : "来源：网关可见上下文";
+    roundCell.appendChild(countNote);
+    roundCell.appendChild(UI.buildMiniMeterSvg(session.countSource === "unverified" ? 0 : session.strictTurns, opts.warnTurns, roundLevel));
     metricsRow.appendChild(roundCell);
 
     // 格子 C：输入上下文体积（180K 预警 / 250K 硬上限）
@@ -326,7 +345,7 @@
           : "normal";
     const tokHead = document.createElement("div");
     tokHead.className = "metric-head";
-    tokHead.textContent = "当前输入上下文（预警 " + UI.formatTokens(opts.warnTokens) + "）";
+    tokHead.textContent = "输入上下文峰值（预警 " + UI.formatTokens(opts.warnTokens) + "）";
     const tokMain = document.createElement("div");
     tokMain.className = "metric-main";
     tokMain.textContent = UI.formatTokens(session.inputTokens) + " / " + UI.formatTokens(opts.maxTokens);
@@ -362,7 +381,7 @@
           sub.title +
           "」：消耗 " +
           sub.calls +
-          " 次调用";
+          " 次请求尝试";
         const splitBtn = document.createElement("button");
         splitBtn.type = "button";
         splitBtn.className = "btn btn-small";
@@ -405,7 +424,7 @@
     return card;
   }
 
-  function renderArchivedTable(archivedList) {
+  function renderArchivedTable(archivedList, options) {
     const container = el("archivedContainer");
     container.textContent = "";
     el("archivedCountLabel").textContent = archivedList.length + " 条归档";
@@ -413,7 +432,7 @@
     if (archivedList.length === 0) {
       const note = document.createElement("div");
       note.className = "session-meta";
-      note.textContent = "暂无已归档会话。写完 HANDOFF.md 交接后的旧窗口可点击「标记已交接归档」收纳到这里。";
+      note.textContent = "暂无已归档会话。写完 HANDOFF.md 交接后的旧窗口可点击「归档本地记录」收纳到这里。";
       container.appendChild(note);
       return;
     }
@@ -422,7 +441,7 @@
     table.className = "archive-table";
     const thead = document.createElement("thead");
     const headRow = document.createElement("tr");
-    ["窗口标题", "合格状态", "总调用", "用户 / 保守回合", "峰值上下文", "最后活跃", "操作"].forEach(function (h) {
+    ["会话标题", "本地状态", "请求尝试", "用户消息 / 完成回合", "峰值上下文", "最后活跃", "操作"].forEach(function (h) {
       const th = document.createElement("th");
       th.textContent = h;
       headRow.appendChild(th);
@@ -435,9 +454,9 @@
       const tr = document.createElement("tr");
       const cells = [
         s.title + " (#" + (s.shortId || s.id.slice(-6)) + ")",
-        s.status.hasViolation ? "存在违规告警" : s.status.isQualified ? "已稳妥合格" : "未满 15 轮",
-        s.totalCalls + " / 100",
-        s.userTurns + " 轮 / " + s.conservativeRounds + " 回合",
+        s.status.badgeText,
+        s.totalCalls + " / " + options.maxCalls,
+        s.countSource === "unverified" ? "消息与回合待核对" : s.userTurns + " 条 / " + s.conservativeRounds + " 回合",
         UI.formatTokens(s.inputTokens),
         UI.formatRelativeTime(s.lastActivityAt)
       ];
@@ -451,7 +470,7 @@
       const restoreBtn = document.createElement("button");
       restoreBtn.type = "button";
       restoreBtn.className = "btn btn-small";
-      restoreBtn.textContent = "移回活跃区";
+      restoreBtn.textContent = "移回未归档区";
       restoreBtn.addEventListener("click", function () {
         const nextArchived = (userOptions.archivedSessions || []).filter(function (id) {
           return id !== s.id;
@@ -476,8 +495,9 @@
       : "就绪 · 等待首个请求流经网关";
 
     el("statTodayTotal").textContent = String(vm.summary.todayTotal);
-    el("statTodayQualified").textContent = String(vm.summary.todayQualified);
-    el("statComplianceRate").textContent = vm.summary.complianceRate + "%";
+    el("statTodayReady").textContent = String(vm.summary.todayReady);
+    el("localThresholdNote").textContent = "用户消息 ≥" + vm.options.minUserTurns + " 条且完成回合 ≥" + vm.options.minQualifyRounds;
+    el("statRunning").textContent = String(vm.summary.runningCount);
     el("statRescueCount").textContent = String(vm.summary.rescueCount);
     el("statAlertCount").textContent = String(vm.summary.alertCount);
 
@@ -485,14 +505,14 @@
 
     const activeContainer = el("activeSessionList");
     activeContainer.textContent = "";
-    el("activeCountLabel").textContent = vm.activeSessions.length + " 个活跃窗口";
+    el("activeCountLabel").textContent = vm.activeSessions.length + " 条未归档 · " + vm.summary.runningCount + " 条待响应";
 
     if (vm.activeSessions.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-box";
       const title = document.createElement("h3");
       title.className = "empty-title";
-      title.textContent = "当前还没有正在运行的 Pirten 会话";
+      title.textContent = "暂无未归档的用户会话";
       const desc = document.createElement("p");
       desc.className = "empty-desc";
       desc.textContent =
@@ -500,7 +520,7 @@
         vm.options.providerId +
         "（" +
         vm.options.targetModel +
-        "）发送第一条任务后，这里会自动展示 100 次调用航道、15 轮合格进度、上下文 Token 与避坑巡检状态。";
+        "）发送任务后，这里会显示本地消息计数、请求预算和上下文提醒。";
       empty.appendChild(title);
       empty.appendChild(desc);
       activeContainer.appendChild(empty);
@@ -510,7 +530,12 @@
       }
     }
 
-    renderArchivedTable(vm.archivedSessions);
+    const backgroundContainer = el("backgroundSessionList");
+    backgroundContainer.textContent = "";
+    el("backgroundCountLabel").textContent = vm.backgroundSessions.length + " 条未归档";
+    el("backgroundSection").classList.toggle("hidden", vm.backgroundSessions.length === 0);
+    for (const session of vm.backgroundSessions) backgroundContainer.appendChild(buildSessionCard(session, vm, []));
+    renderArchivedTable(vm.archivedSessions, vm.options);
   }
 
   function bindEvents() {
@@ -526,14 +551,14 @@
 
     el("btnCopyAgentsMd").addEventListener("click", async function () {
       const res = await UI.copyTextSafe(UI.TEMPLATES.agentsMd);
-      showCopyFeedback("官方 AGENTS.md 避坑规范全文", res);
+      showCopyFeedback("开发与交接规范", res);
     });
 
     el("btnToggleSettings").addEventListener("click", function () {
       const drawer = el("settingsDrawer");
       const willOpen = drawer.classList.contains("hidden");
       if (willOpen) {
-        populateSettingsForm(userOptions);
+        populateSettingsForm(UI.projectViewModelWithOptions(rawSnapshot, userOptions).options);
         drawer.classList.remove("hidden");
       } else {
         drawer.classList.add("hidden");

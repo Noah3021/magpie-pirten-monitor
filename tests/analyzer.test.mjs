@@ -52,7 +52,7 @@ test("剥离 Codex 自动注入的 environment_context 与 AGENTS.md 块，不�
   assert.equal(s.title, "帮我实现订单导出 CSV 接口并补齐单元测试");
 });
 
-test("下限从严：单回合并行调用 5 个工具只算 1 个保守回合，满 2 轮用户 + 15 个保守回合才亮合格绿灯", () => {
+test("下限从严：单回合并行调用 5 个工具只算 1 个保守回合，满 2 轮用户 + 15 个保守回合才达到本地计数条件", () => {
   const state = createInitialState(1000);
   // 构造 3 个回合，每个回合模型并行调用了 5 个 function_call（共 15 个工具调用，但只有 3 个保守回合）
   const input = [
@@ -99,7 +99,7 @@ test("下限从严：单回合并行调用 5 个工具只算 1 个保守回合�
   assert.equal(session.conservativeRounds, 4, "3个历史回合 + 1个刚完成回合 = 4个保守回合");
 
   let evalStatus = evaluateSessionStatus(session, {}, 2600);
-  assert.equal(evalStatus.isQualified, false, "虽然工具调用明细已达 15，但保守回合仅 4，绝不能虚报合格");
+  assert.equal(evalStatus.meetsLocalThreshold, false, "虽然工具调用明细已达 15，但保守回合仅 4，不应满足本地计数条件");
 
   // 继续补足到 15 个保守回合
   const fullInput = [...input];
@@ -134,7 +134,7 @@ test("下限从严：单回合并行调用 5 个工具只算 1 个保守回合�
 
   evalStatus = evaluateSessionStatus(session, {}, 3600);
   assert.equal(session.conservativeRounds >= 15, true);
-  assert.equal(evalStatus.isQualified, true);
+  assert.equal(evalStatus.meetsLocalThreshold, true);
   assert.equal(evalStatus.level, "qualified");
 });
 
@@ -183,7 +183,7 @@ test("上限从紧：503 报错重试、流中断、内部并发子代理全部�
       instructions: "You are a subagent tasked with searching auth references.",
       input: "查找所有鉴权引用"
     },
-    { session: "sess_sub_1" },
+    { session: "sess_sub_1", parentSession: "sess_main" },
     {},
     2100
   );
@@ -196,7 +196,7 @@ test("上限从紧：503 报错重试、流中断、内部并发子代理全部�
       instructions: "You are a subagent tasked with searching auth references.",
       input: "继续查找测试引用"
     },
-    { session: "sess_sub_1" },
+    { session: "sess_sub_1", parentSession: "sess_main" },
     {},
     2300
   );
@@ -309,13 +309,13 @@ test("四项避坑雷达：压缩检测、换模型与 codex-auto-review 检测�
   );
   recordGatewayResponse(state, { output: [{ type: "message", role: "assistant", content: "ok" }] }, { session: "win_A", status: 200 }, {}, 1200, rA1.requestId);
 
-  // 2. 窗口 A 下一轮突然只剩 2 条短摘要（模拟误触压缩）
+  // 2. 窗口 A 提交结构化压缩条目
   const compactRes = recordGatewayRequest(
     state,
     {
       model: "pirten/gpt-6.3-astra",
       input: [
-        { role: "user", content: "Conversation was compacted: 之前做了死信队列" },
+        { type: "compaction", encrypted_content: "summary" },
         { role: "user", content: "继续写文档" }
       ]
     },
@@ -324,11 +324,11 @@ test("四项避坑雷达：压缩检测、换模型与 codex-auto-review 检测�
     2000
   );
   assert.equal(
-    state.sessions["win_A"].alerts.some((a) => a.code === "COMPACTION_SUSPECTED"),
+    state.sessions["win_A"].alerts.some((a) => a.code === "COMPACTION_OBSERVED"),
     true,
-    "应捕获上下文缩水/压缩违规"
+    "应识别结构化压缩证据"
   );
-  assert.equal(compactRes.notifications.some((n) => n.key.includes("COMPACTION_SUSPECTED")), true);
+  assert.equal(compactRes.notifications.some((n) => n.key.includes("COMPACTION_OBSERVED")), true);
 
   // 3. 窗口 A 中途误切到 deepseek 模型
   recordGatewayRequest(
@@ -348,7 +348,7 @@ test("四项避坑雷达：压缩检测、换模型与 codex-auto-review 检测�
   const autoRev = recordGatewayRequest(
     state,
     { model: "codex-auto-review", input: "approve rm -rf dist?" },
-    { session: "win_review" },
+    { session: "win_review", provider: "pirten" },
     {},
     3000
   );
@@ -444,6 +444,6 @@ test("防废卷提醒与标题脱敏：未满 15 轮闲置超 15 分钟自动标
   // 20 分钟后查看看板
   const vm = buildDashboardViewModel(state, { idleRescueMinutes: 15 }, 2000 + 20 * 60_000);
   assert.equal(vm.summary.rescueCount, 1);
-  assert.equal(vm.activeSessions[0].status.isIdleUnqualified, true);
+  assert.equal(vm.activeSessions[0].status.needsFollowUp, true);
   assert.equal(vm.activeSessions[0].status.level, "rescue");
 });

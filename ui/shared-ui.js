@@ -51,6 +51,22 @@
     clearBeforeTimestamp: 0
   };
 
+  function normalizeUiOptions(raw) {
+    const opts = Object.assign({}, DEFAULT_OPTS, raw || {});
+    for (const key of ["warnCalls", "dangerCalls", "maxCalls", "warnTurns", "dangerTurns", "minUserTurns", "minQualifyRounds", "warnTokens", "dangerTokens", "maxTokens", "idleRescueMinutes"]) {
+      const value = Number(opts[key]);
+      const minimum = key.endsWith("Tokens") ? 1000 : 1;
+      opts[key] = Number.isFinite(value) && value >= minimum ? value : DEFAULT_OPTS[key];
+    }
+    opts.providerId = String(opts.providerId || "pirten").trim().toLowerCase() || "pirten";
+    opts.warnCalls = Math.min(opts.warnCalls, opts.maxCalls);
+    opts.dangerCalls = Math.min(opts.maxCalls, Math.max(opts.dangerCalls, opts.warnCalls));
+    opts.dangerTurns = Math.max(opts.dangerTurns, opts.warnTurns);
+    opts.warnTokens = Math.min(opts.warnTokens, opts.maxTokens);
+    opts.dangerTokens = Math.min(opts.maxTokens, Math.max(opts.dangerTokens, opts.warnTokens));
+    return opts;
+  }
+
   function applyTheme(themeObj) {
     const isDark =
       themeObj && typeof themeObj.dark === "boolean"
@@ -132,140 +148,88 @@
     };
   }
 
-  // 将用户在前端保存的阈值/归档/清空动作立即投影到当前快照视图模型，无需等待下一次 API 请求才生效
+function evaluateSessionStatus(session, options = {}, now = Date.now()) {
+  const opts = normalizeUiOptions(options);
+  const isBackground = session.kind === "background_memory";
+  const countsKnown = session.countSource !== "unverified" && !session.mixedProviderHistory;
+  const meetsLocalThreshold = !isBackground && countsKnown && session.userTurns >= opts.minUserTurns &&
+    session.conservativeRounds >= opts.minQualifyRounds;
+  const missingUserTurns = Math.max(0, opts.minUserTurns - session.userTurns);
+  const missingRounds = Math.max(0, opts.minQualifyRounds - session.conservativeRounds);
+  const idleMs = Math.max(0, now - session.lastActivityAt);
+  const isRunning = session.inFlightCount > 0;
+  const needsFollowUp = !isBackground && countsKnown && !session.archived && !meetsLocalThreshold &&
+    session.totalCalls > 0 && !isRunning && idleMs >= opts.idleRescueMinutes * 60_000;
+  const hasRisk = session.alerts.some(a => a.level === "warn" || a.level === "danger");
+  const hasCriticalRisk = session.alerts.some(a => a.level === "danger");
+  const isDangerLimit = session.totalCalls >= opts.dangerCalls || (countsKnown && session.strictTurns >= opts.dangerTurns) || session.inputTokens >= opts.dangerTokens;
+  const isWarnHandoff = session.totalCalls >= opts.warnCalls || (countsKnown && session.strictTurns >= opts.warnTurns) || session.inputTokens >= opts.warnTokens;
+  const handoffReasons = [];
+  if (session.totalCalls >= opts.warnCalls) handoffReasons.push(`请求尝试 ${session.totalCalls}/${opts.maxCalls}`);
+  if (countsKnown && session.strictTurns >= opts.warnTurns) handoffReasons.push(`助手与工具条目 ${session.strictTurns}`);
+  if (session.inputTokens >= opts.warnTokens) handoffReasons.push(`上下文 ${Math.round(session.inputTokens / 1000)}K tokens`);
+  let level = "normal";
+  let badgeText = "尚未满足本地计数条件";
+  if (isBackground) badgeText = "后台记忆任务（按任务特征识别）";
+  else if (!countsKnown) badgeText = "历史计数待校正";
+  else if (meetsLocalThreshold) { level = "qualified"; badgeText = "达到本地计数条件"; }
+  if (!isBackground && needsFollowUp) { level = "rescue"; badgeText = `待跟进 · 缺 ${missingUserTurns} 条用户消息 / ${missingRounds} 个回合`; }
+  if (hasRisk) { level = "warn"; badgeText = "存在风险提醒"; }
+  if (isWarnHandoff) { level = "warn"; badgeText = "已到交接预警线"; }
+  if (hasCriticalRisk || isDangerLimit) { level = "danger"; badgeText = isDangerLimit ? "请收尾并写 HANDOFF.md" : "存在重要风险提醒"; }
+  return {
+    level, badgeText, meetsLocalThreshold, missingUserTurns, missingRounds,
+    needsFollowUp, isRunning, idleMinutes: Math.floor(idleMs / 60_000),
+    isWarnHandoff, isDangerLimit, hasRisk, handoffReasons,
+    callsPercent: Math.min(100, Math.round(session.totalCalls / opts.maxCalls * 100)),
+    turnsPercent: Math.min(100, Math.round(session.strictTurns / opts.warnTurns * 100)),
+    tokensPercent: Math.min(100, Math.round(session.inputTokens / opts.maxTokens * 100))
+  };
+}
+
+
   function projectViewModelWithOptions(rawVm, rawOpts) {
-    const opts = Object.assign({}, DEFAULT_OPTS, rawVm && rawVm.options ? rawVm.options : {}, rawOpts || {});
+    const opts = normalizeUiOptions(Object.assign({}, rawVm && rawVm.options || {}, rawOpts || {}));
     const now = Date.now();
-    const clearBefore = Number(opts.clearBeforeTimestamp || 0);
-    const archivedSet = new Set(Array.isArray(opts.archivedSessions) ? opts.archivedSessions : []);
-
-    const sourceList = []
-      .concat((rawVm && rawVm.activeSessions) || [])
-      .concat((rawVm && rawVm.archivedSessions) || []);
-
+    const archivedIds = Object.prototype.hasOwnProperty.call(rawOpts || {}, "archivedSessions")
+      ? rawOpts.archivedSessions : (rawVm && rawVm.sessions ? rawVm.sessions.filter(s => s.archived) : ((rawVm && rawVm.archivedSessions) || [])).map(s => s.id);
+    const archivedSet = new Set(archivedIds || []);
+    const sourceList = rawVm && rawVm.sessions || [].concat(rawVm && rawVm.activeSessions || [], rawVm && rawVm.backgroundSessions || [], rawVm && rawVm.archivedSessions || []);
     const seen = new Set();
     const recomputed = [];
-
     for (const item of sourceList) {
-      if (!item || !item.id || seen.has(item.id)) continue;
+      if (!item || !item.id || item.provider !== opts.providerId || seen.has(item.id)) continue;
       seen.add(item.id);
-      if (clearBefore > 0 && item.lastActivityAt <= clearBefore && !item.inFlightCount) {
-        continue;
-      }
-
-      const archived = archivedSet.has(item.id);
-      const isQualified =
-        item.userTurns >= opts.minUserTurns && item.conservativeRounds >= opts.minQualifyRounds;
-      const missingUserTurns = Math.max(0, opts.minUserTurns - item.userTurns);
-      const missingRounds = Math.max(0, opts.minQualifyRounds - item.conservativeRounds);
-      const idleMs = Math.max(0, now - item.lastActivityAt);
-      const isIdleUnqualified =
-        !archived &&
-        !isQualified &&
-        item.totalCalls > 0 &&
-        !item.inFlightCount &&
-        idleMs >= opts.idleRescueMinutes * 60000;
-
-      const alerts = Array.isArray(item.alerts) ? item.alerts : [];
-      const hasViolation = alerts.some(function (a) {
-        return ["COMPACTION_SUSPECTED", "MODEL_SWITCH", "AUTO_REVIEW_DETECTED", "SECRET_DETECTED"].indexOf(a.code) !== -1;
-      });
-
-      const isDangerLimit =
-        item.totalCalls >= opts.dangerCalls ||
-        item.strictTurns >= opts.dangerTurns ||
-        item.inputTokens >= opts.dangerTokens;
-
-      const isWarnHandoff =
-        item.totalCalls >= opts.warnCalls ||
-        item.strictTurns >= opts.warnTurns ||
-        item.inputTokens >= opts.warnTokens;
-
-      let level = "normal";
-      let badgeText = "开发中（待满 " + opts.minQualifyRounds + " 轮）";
-      if (hasViolation || isDangerLimit) {
-        level = "danger";
-        badgeText = isDangerLimit ? "立即停手写 HANDOFF.md" : "存在违规风险";
-      } else if (isWarnHandoff) {
-        level = "warn";
-        badgeText = "已到交接预警线";
-      } else if (isIdleUnqualified) {
-        level = "rescue";
-        badgeText = "未满 " + opts.minQualifyRounds + " 轮闲置（差 " + (missingRounds || missingUserTurns) + " 轮）";
-      } else if (isQualified) {
-        level = "qualified";
-        badgeText = "已稳妥合格";
-      }
-
-      recomputed.push(
-        Object.assign({}, item, {
-          archived: archived,
-          status: {
-            level: level,
-            badgeText: badgeText,
-            isQualified: isQualified,
-            missingUserTurns: missingUserTurns,
-            missingRounds: missingRounds,
-            isIdleUnqualified: isIdleUnqualified,
-            idleMinutes: Math.floor(idleMs / 60000),
-            isWarnHandoff: isWarnHandoff,
-            isDangerLimit: isDangerLimit,
-            hasViolation: hasViolation
-          }
-        })
-      );
+      if (opts.clearBeforeTimestamp > 0 && item.lastActivityAt <= opts.clearBeforeTimestamp && !item.inFlightCount) continue;
+      const session = Object.assign({}, item, { archived: archivedSet.has(item.id) });
+      session.status = evaluateSessionStatus(session, opts, now);
+      recomputed.push(session);
     }
-
-    recomputed.sort(function (a, b) {
-      return b.lastActivityAt - a.lastActivityAt;
-    });
-
-    const startOfToday = new Date(now);
-    startOfToday.setHours(0, 0, 0, 0);
-    const todayStartMs = startOfToday.getTime();
-
-    const todaySessions = recomputed.filter(function (s) {
-      return s.createdAt >= todayStartMs || s.lastActivityAt >= todayStartMs;
-    });
-    const todayQualified = todaySessions.filter(function (s) {
-      return s.status.isQualified && !s.status.hasViolation;
-    }).length;
-    const todayJudged = todaySessions.filter(function (s) {
-      return s.archived || s.status.isQualified || s.status.isIdleUnqualified || s.status.hasViolation;
-    });
-    const complianceRate =
-      todayJudged.length > 0 ? Math.round((todayQualified / todayJudged.length) * 100) : 100;
-
-    const activeSessions = recomputed.filter(function (s) {
-      return !s.archived;
-    });
-    const archivedSessions = recomputed.filter(function (s) {
-      return s.archived;
-    });
-
-    const globalAlerts = ((rawVm && rawVm.globalAlerts) || []).filter(function (a) {
-      return !(clearBefore > 0 && a.timestamp <= clearBefore);
-    });
-
+    recomputed.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+    const today = new Date(now);
+    today.setHours(0, 0, 0, 0);
+    const conversations = recomputed.filter(s => s.kind !== "background_memory");
+    const todaySessions = conversations.filter(s => s.createdAt >= today.getTime() || s.lastActivityAt >= today.getTime());
+    const activeSessions = conversations.filter(s => !s.archived);
+    const backgroundSessions = recomputed.filter(s => s.kind === "background_memory" && !s.archived);
+    const archivedSessions = recomputed.filter(s => s.archived);
     return {
-      generatedAt: (rawVm && rawVm.generatedAt) || now,
+      generatedAt: rawVm && rawVm.generatedAt || now,
       options: opts,
-      globalAlerts: globalAlerts,
+      sessions: sourceList,
+      allGlobalAlerts: rawVm && (rawVm.allGlobalAlerts || rawVm.globalAlerts) || [],
+      globalAlerts: (rawVm && (rawVm.allGlobalAlerts || rawVm.globalAlerts) || []).filter(a => a.provider === opts.providerId && !(opts.clearBeforeTimestamp > 0 && a.timestamp <= opts.clearBeforeTimestamp)),
       summary: {
         todayTotal: todaySessions.length,
-        todayQualified: todayQualified,
-        complianceRate: complianceRate,
-        rescueCount: activeSessions.filter(function (s) {
-          return s.status.isIdleUnqualified;
-        }).length,
-        alertCount: activeSessions.filter(function (s) {
-          return s.status.isWarnHandoff || s.status.isDangerLimit || s.status.hasViolation;
-        }).length,
+        todayReady: todaySessions.filter(s => s.status.meetsLocalThreshold).length,
+        runningCount: activeSessions.filter(s => s.status.isRunning).length,
+        backgroundCount: backgroundSessions.length,
+        rescueCount: activeSessions.filter(s => s.status.needsFollowUp).length,
+        alertCount: activeSessions.filter(s => s.status.isWarnHandoff || s.status.hasRisk).length,
         activeCount: activeSessions.length,
         archivedCount: archivedSessions.length
       },
-      activeSessions: activeSessions,
-      archivedSessions: archivedSessions
+      activeSessions, backgroundSessions, archivedSessions
     };
   }
 
@@ -321,12 +285,12 @@
     return el;
   }
 
-  // 构建 0 -> 15(合格) -> 78(交接) -> 100(封顶) 双边界安全航道 SVG（无任何内联 style 属性）
-  function buildFlightEnvelopeSvg(currentValue, minQualify, warnAt, maxCap, level) {
+  // 请求预算进度；颜色表示交接余量。
+  function buildFlightEnvelopeSvg(currentValue, warnAt, dangerAt, maxCap, level) {
     const cap = Math.max(1, maxCap || 100);
-    const qPct = Math.min(100, Math.max(0, (minQualify / cap) * 100));
+    const qPct = 0;
     const wPct = Math.min(100, Math.max(qPct, (warnAt / cap) * 100));
-    const dPct = Math.min(100, Math.max(wPct, 88));
+    const dPct = Math.min(100, Math.max(wPct, (dangerAt / cap) * 100));
     const curPct = Math.min(100, Math.max(0, (currentValue / cap) * 100));
 
     const svg = createSvgElement("svg", {
