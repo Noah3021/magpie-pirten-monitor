@@ -62,6 +62,7 @@ export function loadPersistedState(customRoot = PLUGIN_ROOT, now = Date.now()) {
     session.alerts = (session.alerts || []).filter(alert => alert.code !== "COMPACTION_SUSPECTED");
   }
   parsed.globalAlerts = Array.isArray(parsed.globalAlerts) ? parsed.globalAlerts : [];
+  parsed.safetyRejections = Array.isArray(parsed.safetyRejections) ? parsed.safetyRejections : [];
   parsed.rawToRoot = parsed.rawToRoot && typeof parsed.rawToRoot === "object" ? parsed.rawToRoot : {};
   return parsed;
 }
@@ -76,6 +77,7 @@ export function persistStateAndSnapshot(state, options = {}, customRoot = PLUGIN
     createdAt: state.createdAt ?? now,
     updatedAt: now,
     globalAlerts: state.globalAlerts ?? [],
+    safetyRejections: state.safetyRejections ?? [],
     sessions: state.sessions ?? {},
     rawToRoot: state.rawToRoot ?? {}
   };

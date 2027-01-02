@@ -30,6 +30,14 @@
     }
 
     const latest = vm.activeSessions[0];
+    const limits = latest.status.limits || {
+      maxCalls: vm.options.maxCalls,
+      warnCalls: vm.options.warnCalls,
+      dangerCalls: vm.options.dangerCalls,
+      maxTurns: vm.options.maxTurns || 100,
+      minUserTurns: vm.options.minUserTurns,
+      minQualifyRounds: vm.options.minQualifyRounds
+    };
     const card = document.createElement("div");
     card.className = "session-card";
     card.setAttribute("data-level", latest.status.level);
@@ -47,6 +55,12 @@
     pill.textContent = latest.status.badgeText;
     titleWrap.appendChild(title);
     titleWrap.appendChild(pill);
+    if (latest.status.inBonusZone) {
+      const bonus = document.createElement("span");
+      bonus.className = "bonus-pill";
+      bonus.textContent = "+10% 加分区";
+      titleWrap.appendChild(bonus);
+    }
     head.appendChild(titleWrap);
 
     const nums = document.createElement("span");
@@ -54,14 +68,14 @@
     nums.textContent =
       "请求尝试 " +
       latest.totalCalls +
-      "/" + vm.options.maxCalls + " · 用户消息 " +
+      "/" + limits.maxCalls + " · 用户 " +
       latest.userTurns +
-      "/" + vm.options.minUserTurns + " · 完成 " +
+      "/" + limits.minUserTurns + " · 助手 " +
       latest.conservativeRounds +
-      "/" + vm.options.minQualifyRounds + " 回合 · 上下文峰值 " +
+      "/" + limits.maxTurns + " 轮 · 上下文峰值 " +
       UI.formatTokens(latest.inputTokens);
     if (latest.countSource === "unverified") {
-      nums.textContent = "请求尝试 " + latest.totalCalls + "/" + vm.options.maxCalls + " · 消息与回合待核对 · 上下文峰值 " + UI.formatTokens(latest.inputTokens);
+      nums.textContent = "请求尝试 " + latest.totalCalls + "/" + limits.maxCalls + " · 消息与回合待核对 · 上下文峰值 " + UI.formatTokens(latest.inputTokens);
     }
     head.appendChild(nums);
     card.appendChild(head);
@@ -71,9 +85,9 @@
     envBox.appendChild(
       UI.buildFlightEnvelopeSvg(
         latest.totalCalls,
-        vm.options.warnCalls,
-        vm.options.dangerCalls,
-        vm.options.maxCalls,
+        limits.warnCalls,
+        limits.dangerCalls,
+        limits.maxCalls,
         latest.status.level
       )
     );

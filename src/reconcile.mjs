@@ -53,6 +53,7 @@ export function reconcileCodexSessions(state, codexHome, providerId = "pirten") 
     session.conservativeRounds = parsed.historyConservativeRounds;
     session.strictTurns = parsed.historyStrictTurns;
     session.toolCallCount = parsed.toolCallItems;
+    session.toolOutputCount = parsed.toolOutputItems;
     session.countSource = "client_history";
     session.incrementalBase = null;
     corrected.push(session.id);

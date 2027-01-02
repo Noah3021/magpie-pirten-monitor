@@ -98,6 +98,22 @@
   function buildSessionCard(session, vm, allActiveSessions) {
     const opts = vm.options;
     const st = session.status;
+    const limits = st.limits || {
+      family: "gpt",
+      maxCalls: opts.maxCalls,
+      warnCalls: opts.warnCalls,
+      dangerCalls: opts.dangerCalls,
+      maxTurns: opts.maxTurns || 100,
+      warnTurns: opts.warnTurns,
+      dangerTurns: opts.dangerTurns,
+      maxTokens: opts.maxTokens,
+      warnTokens: opts.warnTokens,
+      dangerTokens: opts.dangerTokens,
+      minUserTurns: opts.minUserTurns,
+      minQualifyRounds: opts.minQualifyRounds,
+      bonusMinRounds: 75,
+      bonusMaxRounds: 100
+    };
     const card = document.createElement("article");
     card.className = "session-card";
     card.setAttribute("data-level", st.level);
@@ -125,6 +141,21 @@
     badge.setAttribute("data-level", st.level);
     badge.textContent = st.badgeText;
     titleWrap.appendChild(badge);
+
+    if (st.inBonusZone) {
+      const bonusTag = document.createElement("span");
+      bonusTag.className = "bonus-pill";
+      bonusTag.textContent = "榜单 +10% 加分区 (" + limits.bonusMinRounds + "–" + limits.bonusMaxRounds + " 轮)";
+      titleWrap.appendChild(bonusTag);
+    }
+
+    if (st.serverHandoffStatus) {
+      const hdrTag = document.createElement("span");
+      hdrTag.className = "status-pill";
+      hdrTag.setAttribute("data-level", st.serverHandoffStatus === "rotate_required" ? "danger" : "warn");
+      hdrTag.textContent = "网关头: " + st.serverHandoffStatus;
+      titleWrap.appendChild(hdrTag);
+    }
 
     if (session.isHandoffContinuation) {
       const hoTag = document.createElement("span");
@@ -208,7 +239,7 @@
     head.appendChild(actions);
     card.appendChild(head);
 
-    // 2. 双边界安全航道尺（以最接近上限的主控指标绘制位置）
+    // 2. 双边界安全航道尺（按当前模型规格的请求预算绘制）
     const envelopeProgress = session.totalCalls;
     const envelopeBox = document.createElement("div");
     envelopeBox.className = "envelope-box";
@@ -218,18 +249,20 @@
     const envTitle = document.createElement("span");
     envTitle.className = "envelope-title";
     envTitle.textContent =
-      "请求预算参考：" +
+      "请求预算参考（" +
+      (limits.family === "gemini" ? "Gemini" : "GPT") +
+      "）：" +
       envelopeProgress +
       " / " +
-      opts.maxCalls +
-      "（交接预警 " +
-      opts.warnCalls +
-      " — " +
-      opts.maxCalls +
-      " 请求预算）";
+      limits.maxCalls +
+      "（85% 预警 " +
+      limits.warnCalls +
+      " — 上限 " +
+      limits.maxCalls +
+      "）";
     const envLegend = document.createElement("span");
     envLegend.className = "envelope-legend";
-    envLegend.textContent = "按请求尝试数预留交接余量，未抵扣上游免计费请求";
+    envLegend.textContent = "非自动调用按会话跨日累计（含在途预占），未抵扣上游免计费请求";
     envHeader.appendChild(envTitle);
     envHeader.appendChild(envLegend);
     envelopeBox.appendChild(envHeader);
@@ -237,9 +270,9 @@
     envelopeBox.appendChild(
       UI.buildFlightEnvelopeSvg(
         envelopeProgress,
-        opts.warnCalls,
-        opts.dangerCalls,
-        opts.maxCalls,
+        limits.warnCalls,
+        limits.dangerCalls,
+        limits.maxCalls,
         st.level
       )
     );
@@ -249,13 +282,13 @@
     const metricsRow = document.createElement("div");
     metricsRow.className = "metrics-row";
 
-    // 格子 A：单会话累计 API 总调用（上限 100 次）
+    // 格子 A：单会话累计 API 总调用（GPT 100 / Gemini 140）
     const callCell = document.createElement("div");
     callCell.className = "metric-item";
     const callLevel =
-      session.totalCalls >= opts.dangerCalls
+      session.totalCalls >= limits.dangerCalls
         ? "danger"
-        : session.totalCalls >= opts.warnCalls
+        : session.totalCalls >= limits.warnCalls
           ? "warn"
           : st.meetsLocalThreshold
             ? "qualified"
@@ -263,10 +296,10 @@
     callCell.innerHTML = "";
     const callHead = document.createElement("div");
     callHead.className = "metric-head";
-    callHead.textContent = "累计请求尝试（预算 " + opts.maxCalls + " 次）";
+    callHead.textContent = "累计请求尝试（预警 " + limits.warnCalls + " / 上限 " + limits.maxCalls + "）";
     const callMain = document.createElement("div");
     callMain.className = "metric-main";
-    callMain.textContent = session.totalCalls + " / " + opts.maxCalls + " 次";
+    callMain.textContent = session.totalCalls + " / " + limits.maxCalls + " 次";
     const callSub = document.createElement("div");
     callSub.className = "metric-sub";
     callSub.textContent =
@@ -274,55 +307,57 @@
       session.mainCalls +
       " + 子代理 " +
       session.subagentCalls +
-      (session.retryOrErrorCalls > 0 ? "（含 503/异常 " + session.retryOrErrorCalls + "）" : "") +
+      (session.retryOrErrorCalls > 0 ? "（含 429/503/异常 " + session.retryOrErrorCalls + "）" : "") +
       (session.interruptedCalls > 0 ? "（含中断 " + session.interruptedCalls + "）" : "");
     callCell.appendChild(callHead);
     callCell.appendChild(callMain);
     callCell.appendChild(callSub);
-    callCell.appendChild(UI.buildMiniMeterSvg(session.totalCalls, opts.maxCalls, callLevel));
+    callCell.appendChild(UI.buildMiniMeterSvg(session.totalCalls, limits.maxCalls, callLevel));
     metricsRow.appendChild(callCell);
 
-    // 格子 B：合格判定（下限从严）与从紧轮次
+    // 格子 B：本地可见用户消息与有效助手回复轮次（工具调用不另加轮数）
     const roundCell = document.createElement("div");
     roundCell.className = "metric-item";
     const roundLevel =
-      session.strictTurns >= opts.dangerTurns
+      session.conservativeRounds >= limits.dangerTurns
         ? "danger"
-        : session.strictTurns >= opts.warnTurns
+        : session.conservativeRounds >= limits.warnTurns
           ? "warn"
           : st.meetsLocalThreshold
             ? "qualified"
             : "normal";
     const roundHead = document.createElement("div");
     roundHead.className = "metric-head";
-    roundHead.textContent = "本地可见消息与完成回合";
+    roundHead.textContent = "助手回复轮次（预警 " + limits.warnTurns + " / 上限 " + limits.maxTurns + "）";
     const roundMain = document.createElement("div");
     roundMain.className = "metric-main";
     roundMain.textContent =
-      "用户消息 " +
+      "用户 " +
       session.userTurns +
       "/" +
-      opts.minUserTurns +
-      " 条 · 完成 " +
+      limits.minUserTurns +
+      " 轮 · 助手 " +
       session.conservativeRounds +
       "/" +
-      opts.minQualifyRounds +
-      " 回合";
+      limits.maxTurns +
+      " 轮";
     if (session.kind === "background_memory") {
-      roundMain.textContent = session.countSource === "unverified" ? "历史消息与回合待核对" : "任务消息 " + session.userTurns + " 条 · 完成 " + session.conservativeRounds + " 回合";
+      roundMain.textContent = session.countSource === "unverified" ? "历史消息与回合待核对" : "任务消息 " + session.userTurns + " 条 · 完成 " + session.conservativeRounds + " 轮";
     } else if (session.countSource === "unverified") {
       roundMain.textContent = "历史计数待校正";
     }
     const roundSub = document.createElement("div");
     roundSub.className = "metric-sub";
     roundSub.textContent =
-      "助手与工具条目：" +
-      session.strictTurns +
-      "/" +
-      opts.warnTurns +
-      "（工具调用 " +
+      "最低建议 ≥" +
+      limits.minQualifyRounds +
+      " 轮 · 加分区 " +
+      limits.bonusMinRounds +
+      "–" +
+      limits.bonusMaxRounds +
+      " 轮 · 工具调用 " +
       session.toolCallCount +
-      " 次）";
+      " 次（不另加轮数）";
     if (session.countSource === "unverified") roundSub.textContent = "缺少按当前提供商区分的完整消息记录";
     roundCell.appendChild(roundHead);
     roundCell.appendChild(roundMain);
@@ -331,24 +366,24 @@
     countNote.className = "metric-sub";
     countNote.textContent = session.countSource === "client_history" ? "来源：客户端记录" : "来源：网关可见上下文";
     roundCell.appendChild(countNote);
-    roundCell.appendChild(UI.buildMiniMeterSvg(session.countSource === "unverified" ? 0 : session.strictTurns, opts.warnTurns, roundLevel));
+    roundCell.appendChild(UI.buildMiniMeterSvg(session.countSource === "unverified" ? 0 : session.conservativeRounds, limits.maxTurns, roundLevel));
     metricsRow.appendChild(roundCell);
 
-    // 格子 C：输入上下文体积（180K 预警 / 250K 硬上限）
+    // 格子 C：输入上下文体积（GPT 212.5K/250K · Gemini 850K/1M）
     const tokCell = document.createElement("div");
     tokCell.className = "metric-item";
     const tokLevel =
-      session.inputTokens >= opts.dangerTokens
+      session.inputTokens >= limits.dangerTokens
         ? "danger"
-        : session.inputTokens >= opts.warnTokens
+        : session.inputTokens >= limits.warnTokens
           ? "warn"
           : "normal";
     const tokHead = document.createElement("div");
     tokHead.className = "metric-head";
-    tokHead.textContent = "输入上下文峰值（预警 " + UI.formatTokens(opts.warnTokens) + "）";
+    tokHead.textContent = "输入上下文峰值（85% 预警 " + UI.formatTokens(limits.warnTokens) + "）";
     const tokMain = document.createElement("div");
     tokMain.className = "metric-main";
-    tokMain.textContent = UI.formatTokens(session.inputTokens) + " / " + UI.formatTokens(opts.maxTokens);
+    tokMain.textContent = UI.formatTokens(session.inputTokens) + " / " + UI.formatTokens(limits.maxTokens);
     const tokSub = document.createElement("div");
     tokSub.className = "metric-sub";
     const srcLabel =
@@ -361,7 +396,7 @@
     tokCell.appendChild(tokHead);
     tokCell.appendChild(tokMain);
     tokCell.appendChild(tokSub);
-    tokCell.appendChild(UI.buildMiniMeterSvg(session.inputTokens, opts.maxTokens, tokLevel));
+    tokCell.appendChild(UI.buildMiniMeterSvg(session.inputTokens, limits.maxTokens, tokLevel));
     metricsRow.appendChild(tokCell);
 
     card.appendChild(metricsRow);
@@ -455,8 +490,8 @@
       const cells = [
         s.title + " (#" + (s.shortId || s.id.slice(-6)) + ")",
         s.status.badgeText,
-        s.totalCalls + " / " + options.maxCalls,
-        s.countSource === "unverified" ? "消息与回合待核对" : s.userTurns + " 条 / " + s.conservativeRounds + " 回合",
+        s.totalCalls + " / " + ((s.status.limits && s.status.limits.maxCalls) || options.maxCalls),
+        s.countSource === "unverified" ? "消息与回合待核对" : s.userTurns + " 轮 / " + s.conservativeRounds + " 轮",
         UI.formatTokens(s.inputTokens),
         UI.formatRelativeTime(s.lastActivityAt)
       ];
@@ -489,7 +524,7 @@
     const vm = UI.projectViewModelWithOptions(rawSnapshot, userOptions);
 
     el("providerModelTag").textContent =
-      "只读旁路监控 · " + vm.options.providerId + " / " + vm.options.targetModel;
+      "只读旁路监控 · " + vm.options.providerId + " / " + vm.options.targetModel + " · " + (vm.options.geminiModel || "gemini-4-neon-high");
     el("syncTimeLabel").textContent = rawSnapshot
       ? "实时同步 · " + UI.formatRelativeTime(rawSnapshot.generatedAt)
       : "就绪 · 等待首个请求流经网关";
@@ -546,12 +581,12 @@
 
     el("btnCopyResumeHandoff").addEventListener("click", async function () {
       const res = await UI.copyTextSafe(UI.TEMPLATES.resumeHandoff);
-      showCopyFeedback("新窗口首句「阅读 HANDOFF.md 继续执行」", res);
+      showCopyFeedback("新会话续接开场白模板", res);
     });
 
     el("btnCopyAgentsMd").addEventListener("click", async function () {
       const res = await UI.copyTextSafe(UI.TEMPLATES.agentsMd);
-      showCopyFeedback("开发与交接规范", res);
+      showCopyFeedback("最新 AGENTS.md 开发与交接规范", res);
     });
 
     el("btnToggleSettings").addEventListener("click", function () {
@@ -569,9 +604,9 @@
       await persistOptionsAndRender({
         providerId: el("optProviderId").value.trim() || "pirten",
         targetModel: el("optTargetModel").value.trim() || "gpt-6.3-astra",
-        warnCalls: Number(el("optWarnCalls").value) || 78,
-        warnTurns: Number(el("optWarnTurns").value) || 78,
-        warnTokens: Number(el("optWarnTokens").value) || 180000,
+        warnCalls: Number(el("optWarnCalls").value) || 85,
+        warnTurns: Number(el("optWarnTurns").value) || 85,
+        warnTokens: Number(el("optWarnTokens").value) || 212500,
         minQualifyRounds: Number(el("optMinQualifyRounds").value) || 15,
         idleRescueMinutes: Number(el("optIdleRescueMinutes").value) || 15,
         desktopNotifications: el("optDesktopNotifications").checked,
@@ -584,15 +619,17 @@
       const resetPatch = {
         providerId: "pirten",
         targetModel: "gpt-6.3-astra",
-        warnCalls: 78,
-        dangerCalls: 88,
+        geminiModel: "gemini-4-neon-high",
+        warnCalls: 85,
+        dangerCalls: 93,
         maxCalls: 100,
-        warnTurns: 78,
-        dangerTurns: 85,
+        warnTurns: 85,
+        dangerTurns: 93,
+        maxTurns: 100,
         minUserTurns: 2,
         minQualifyRounds: 15,
-        warnTokens: 180000,
-        dangerTokens: 200000,
+        warnTokens: 212500,
+        dangerTokens: 230000,
         maxTokens: 250000,
         idleRescueMinutes: 15,
         desktopNotifications: true,

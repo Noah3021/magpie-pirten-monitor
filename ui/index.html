@@ -50,13 +50,13 @@
 
       <section class="handoff-bar" aria-label="一键交接快捷指令">
         <div>
-          <span class="handoff-bar-label">78~80 轮安全交接工具条</span>
-          <span class="handoff-bar-sub">点击复制标准指令，直接粘贴回 Codex 窗口执行</span>
+          <span class="handoff-bar-label">85% 安全交接工具条</span>
+          <span class="handoff-bar-sub">GPT 85 次/85 轮/212.5K · Gemini 119 次/119 轮/850K（优先响应服务端交接头）</span>
         </div>
         <div class="handoff-actions">
           <button type="button" class="btn btn-amber" id="btnCopyWriteHandoff">复制「催写 5 小节 HANDOFF.md」指令</button>
-          <button type="button" class="btn btn-primary" id="btnCopyResumeHandoff">复制「阅读 HANDOFF.md 继续执行」首句</button>
-          <button type="button" class="btn" id="btnCopyAgentsMd">复制开发与交接规范</button>
+          <button type="button" class="btn btn-primary" id="btnCopyResumeHandoff">复制新会话续接开场白</button>
+          <button type="button" class="btn" id="btnCopyAgentsMd">复制最新 AGENTS.md 规范</button>
         </div>
       </section>
 
@@ -78,16 +78,16 @@
             <input type="text" id="optTargetModel" class="field-input" />
           </label>
           <label class="field-group">
-            <span class="field-label">请求尝试预警线（参考预算 100 次）</span>
+            <span class="field-label">GPT 请求尝试预警线（默认 85 / 上限 100）</span>
             <input type="number" id="optWarnCalls" class="field-input" min="10" max="99" />
           </label>
           <label class="field-group">
-            <span class="field-label">助手与工具条目预警线</span>
+            <span class="field-label">GPT 助手轮次预警线（默认 85 / 上限 100，工具不另加轮数）</span>
             <input type="number" id="optWarnTurns" class="field-input" min="10" max="99" />
           </label>
           <label class="field-group">
-            <span class="field-label">上下文 Token 预警线（上限 250K）</span>
-            <input type="number" id="optWarnTokens" class="field-input" step="5000" min="20000" max="245000" />
+            <span class="field-label">GPT 上下文 Token 预警线（默认 212500 / 上限 250K）</span>
+            <input type="number" id="optWarnTokens" class="field-input" step="2500" min="20000" max="245000" />
           </label>
           <label class="field-group">
             <span class="field-label">本地进度参考回合数</span>
@@ -101,7 +101,7 @@
         <div class="checkbox-row">
           <label>
             <input type="checkbox" id="optDesktopNotifications" />
-            开启 Windows 系统桌面弹窗提醒（78条目 / 180K / 重要风险时触发）
+            开启 Windows 系统桌面弹窗提醒（达 85% 预警 / 服务端交接头 / 重要风险时触发）
           </label>
           <label>
             <input type="checkbox" id="optAutoMergeSubagents" />

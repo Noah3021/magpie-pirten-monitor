@@ -2,25 +2,68 @@
  * Pirten 开发者计划监控核心纯函数分析引擎
  *
  * 设计准则：
- * 1. 100% 旁路只读：只读取请求/响应结构提取统计量，绝不修改原对象，绝不落盘原始代码或密钥。
- * 2. 本地进度：用户消息与已完成模型回合分别统计，不替代服务端质量判定。
- * 3. 上限从紧：交接预警按「总调用次数(含503重试/中断/子代理) ≥ 78」、「助手+工具明细轮次 ≥ 78」、「输入上下文 ≥ 180K」三线谁先撞线谁先报警。
+ * 1. 100% 旁路只读：只读取请求/响应结构与响应头提取统计量，绝不修改原对象，绝不落盘原始代码或密钥。
+ * 2. 官方口径对齐：历史助手轮次不含本次回复，工具调用不另加轮数；非自动调用按会话跨日累计（含在途预占）。
+ * 3. 三线 85% 预警与响应头联动：GPT（85 次调用 / 85 轮助手 / 212.5K tokens）与 Gemini（119 次调用 / 119 轮助手 / 850K tokens）按模型分别套用，并优先响应 X-Pirten-Handoff-Status。
  */
 
 import crypto from "node:crypto";
 
+export const MODEL_PROFILES = Object.freeze({
+  gpt: Object.freeze({
+    family: "gpt",
+    maxCalls: 100,
+    warnCalls: 85,
+    dangerCalls: 93,
+    maxTurns: 100,
+    warnTurns: 85,
+    dangerTurns: 93,
+    maxTokens: 250000,
+    warnTokens: 212500,
+    dangerTokens: 230000,
+    minUserTurns: 2,
+    minQualifyRounds: 15,
+    bonusMinRounds: 75,
+    bonusMaxRounds: 100
+  }),
+  gemini: Object.freeze({
+    family: "gemini",
+    maxCalls: 140,
+    warnCalls: 119,
+    dangerCalls: 130,
+    maxTurns: 140,
+    warnTurns: 119,
+    dangerTurns: 130,
+    maxTokens: 1000000,
+    warnTokens: 850000,
+    dangerTokens: 920000,
+    minUserTurns: 2,
+    minUserTurnsWithTools: 1,
+    minQualifyRounds: 15,
+    bonusMinRounds: 85,
+    bonusMaxRounds: 140
+  })
+});
+
+export const PAYLOAD_MAX_BYTES = 32 * 1024 * 1024;
+export const PAYLOAD_WARN_BYTES = Math.floor(PAYLOAD_MAX_BYTES * 0.85);
+export const SAFETY_REJECTION_WINDOW_MS = 10 * 60_000;
+export const SAFETY_REJECTION_THRESHOLD = 3;
+
 export const DEFAULT_OPTIONS = Object.freeze({
   providerId: "pirten",
   targetModel: "gpt-6.3-astra",
-  warnCalls: 78,
-  dangerCalls: 88,
+  geminiModel: "gemini-4-neon-high",
+  warnCalls: 85,
+  dangerCalls: 93,
   maxCalls: 100,
-  warnTurns: 78,
-  dangerTurns: 85,
+  warnTurns: 85,
+  dangerTurns: 93,
+  maxTurns: 100,
   minUserTurns: 2,
   minQualifyRounds: 15,
-  warnTokens: 180000,
-  dangerTokens: 200000,
+  warnTokens: 212500,
+  dangerTokens: 230000,
   maxTokens: 250000,
   idleRescueMinutes: 15,
   desktopNotifications: true,
@@ -35,11 +78,13 @@ export function normalizeOptions(raw = {}) {
   const opts = {
     providerId: String(raw.providerId ?? DEFAULT_OPTIONS.providerId).trim().toLowerCase() || "pirten",
     targetModel: String(raw.targetModel ?? DEFAULT_OPTIONS.targetModel).trim().toLowerCase() || "gpt-6.3-astra",
+    geminiModel: String(raw.geminiModel ?? DEFAULT_OPTIONS.geminiModel).trim().toLowerCase() || "gemini-4-neon-high",
     warnCalls: num(raw.warnCalls, DEFAULT_OPTIONS.warnCalls),
     dangerCalls: num(raw.dangerCalls, DEFAULT_OPTIONS.dangerCalls),
     maxCalls: num(raw.maxCalls, DEFAULT_OPTIONS.maxCalls),
     warnTurns: num(raw.warnTurns, DEFAULT_OPTIONS.warnTurns),
     dangerTurns: num(raw.dangerTurns, DEFAULT_OPTIONS.dangerTurns),
+    maxTurns: num(raw.maxTurns, DEFAULT_OPTIONS.maxTurns),
     minUserTurns: num(raw.minUserTurns, DEFAULT_OPTIONS.minUserTurns),
     minQualifyRounds: num(raw.minQualifyRounds, DEFAULT_OPTIONS.minQualifyRounds),
     warnTokens: num(raw.warnTokens, DEFAULT_OPTIONS.warnTokens, 1000),
@@ -58,10 +103,66 @@ export function normalizeOptions(raw = {}) {
   };
   opts.warnCalls = Math.min(opts.warnCalls, opts.maxCalls);
   opts.dangerCalls = Math.min(opts.maxCalls, Math.max(opts.dangerCalls, opts.warnCalls));
-  opts.dangerTurns = Math.max(opts.dangerTurns, opts.warnTurns);
+  opts.warnTurns = Math.min(opts.warnTurns, opts.maxTurns);
+  opts.dangerTurns = Math.min(opts.maxTurns, Math.max(opts.dangerTurns, opts.warnTurns));
   opts.warnTokens = Math.min(opts.warnTokens, opts.maxTokens);
   opts.dangerTokens = Math.min(opts.maxTokens, Math.max(opts.dangerTokens, opts.warnTokens));
   return opts;
+}
+
+export function isGeminiModelName(modelName = "", options = {}) {
+  const opts = normalizeOptions(options);
+  const lower = String(modelName || "").trim().toLowerCase();
+  if (!lower) return false;
+  return Boolean((opts.geminiModel && lower.includes(opts.geminiModel)) || lower.includes("gemini-4-neon"));
+}
+
+export function isSupportedPirtenModel(modelName = "", options = {}) {
+  const opts = normalizeOptions(options);
+  const lower = String(modelName || "").trim().toLowerCase();
+  if (!lower) return false;
+  return lower.includes(opts.targetModel) || isGeminiModelName(lower, opts);
+}
+
+export function resolveSessionLimits(session = {}, options = {}) {
+  const opts = normalizeOptions(options);
+  const isGemini = isGeminiModelName(session.primaryModel, opts);
+  if (isGemini) {
+    const profile = MODEL_PROFILES.gemini;
+    const hasPairedTools = Boolean((session.toolOutputCount || 0) > 0 && (session.toolCallCount || 0) > 0);
+    return {
+      family: "gemini",
+      maxCalls: profile.maxCalls,
+      warnCalls: profile.warnCalls,
+      dangerCalls: profile.dangerCalls,
+      maxTurns: profile.maxTurns,
+      warnTurns: profile.warnTurns,
+      dangerTurns: profile.dangerTurns,
+      maxTokens: profile.maxTokens,
+      warnTokens: profile.warnTokens,
+      dangerTokens: profile.dangerTokens,
+      minUserTurns: hasPairedTools ? profile.minUserTurnsWithTools : opts.minUserTurns,
+      minQualifyRounds: opts.minQualifyRounds,
+      bonusMinRounds: profile.bonusMinRounds,
+      bonusMaxRounds: profile.bonusMaxRounds
+    };
+  }
+  return {
+    family: "gpt",
+    maxCalls: opts.maxCalls,
+    warnCalls: opts.warnCalls,
+    dangerCalls: opts.dangerCalls,
+    maxTurns: opts.maxTurns,
+    warnTurns: opts.warnTurns,
+    dangerTurns: opts.dangerTurns,
+    maxTokens: opts.maxTokens,
+    warnTokens: opts.warnTokens,
+    dangerTokens: opts.dangerTokens,
+    minUserTurns: opts.minUserTurns,
+    minQualifyRounds: opts.minQualifyRounds,
+    bonusMinRounds: MODEL_PROFILES.gpt.bonusMinRounds,
+    bonusMaxRounds: MODEL_PROFILES.gpt.bonusMaxRounds
+  };
 }
 
 export function createInitialState(now = Date.now()) {
@@ -70,6 +171,7 @@ export function createInitialState(now = Date.now()) {
     createdAt: now,
     updatedAt: now,
     globalAlerts: [],
+    safetyRejections: [],
     sessions: {},
     rawToRoot: {},
     inFlightRequests: {}
@@ -274,10 +376,43 @@ const TOOL_OUTPUT_ITEM_TYPES = new Set([
   "mcp_call_output"
 ]);
 
+function getHeaderIgnoreCase(headers, targetName) {
+  if (!headers || typeof headers !== "object") return "";
+  const lowerTarget = String(targetName || "").toLowerCase();
+  if (typeof headers.get === "function") {
+    const val = headers.get(lowerTarget) ?? headers.get(targetName);
+    return typeof val === "string" ? val.trim() : "";
+  }
+  for (const [key, val] of Object.entries(headers)) {
+    if (String(key).toLowerCase() === lowerTarget) {
+      if (Array.isArray(val)) return String(val[0] ?? "").trim();
+      return typeof val === "string" ? val.trim() : "";
+    }
+  }
+  return "";
+}
+
+function extractGeminiPartsText(parts) {
+  if (!Array.isArray(parts)) return "";
+  const chunks = [];
+  for (const part of parts) {
+    if (!part || typeof part !== "object") continue;
+    if (typeof part.text === "string" && !part.thought) chunks.push(part.text);
+  }
+  return chunks.join("\n");
+}
+
+function hasGeminiAttachment(parts) {
+  return Array.isArray(parts) && parts.some(part =>
+    part && (part.inlineData || part.inline_data || part.fileData || part.file_data)
+  );
+}
+
 /**
- * 解析 /v1/responses 或 /v1/chat/completions 请求体中的轮次、文本与上下文估算
+ * 解析 /v1/responses、/v1/chat/completions 或 Gemini /v1beta 请求体中的轮次、文本与上下文估算
  */
 const UNFINISHED_STATUSES = new Set(["failed", "incomplete", "cancelled", "canceled", "in_progress", "queued"]);
+const SAFETY_FINISH_REASONS = new Set(["content_filter", "safety", "prohibited_content", "recitation", "blocklist", "spii"]);
 
 function hasAttachment(content) {
   return Array.isArray(content) && content.some(part =>
@@ -285,11 +420,32 @@ function hasAttachment(content) {
   );
 }
 
+function estimateAttachmentBytes(content) {
+  if (!Array.isArray(content)) return 0;
+  let bytes = 0;
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    if (typeof part.image_url === "string") bytes += part.image_url.length;
+    else if (typeof part.image_url?.url === "string") bytes += part.image_url.url.length;
+    if (typeof part.file_data === "string") bytes += part.file_data.length;
+    if (typeof part.inlineData?.data === "string") bytes += part.inlineData.data.length;
+    if (typeof part.inline_data?.data === "string") bytes += part.inline_data.data.length;
+  }
+  return bytes;
+}
+
 export function parseRequestPayload(body = {}) {
-  const instructionsText = typeof body.instructions === "string" ? body.instructions : "";
-  const items = typeof body.input === "string"
-    ? [{ role: "user", content: body.input }]
-    : Array.isArray(body.input) ? body.input : Array.isArray(body.messages) ? body.messages : [];
+  const isGeminiFormat = !Array.isArray(body.input) && !Array.isArray(body.messages) && Array.isArray(body.contents);
+  const instructionsText = typeof body.instructions === "string"
+    ? body.instructions
+    : typeof body.systemInstruction === "string"
+      ? body.systemInstruction
+      : extractGeminiPartsText(body.systemInstruction?.parts || body.system_instruction?.parts);
+  const items = isGeminiFormat
+    ? body.contents
+    : typeof body.input === "string"
+      ? [{ role: "user", content: body.input }]
+      : Array.isArray(body.input) ? body.input : Array.isArray(body.messages) ? body.messages : [];
   let humanUserTurns = 0;
   let rawUserItems = 0;
   let assistantMessages = 0;
@@ -301,6 +457,7 @@ export function parseRequestPayload(body = {}) {
   let compactionEvidence = null;
   let inModelGenerationBlock = false;
   let lastItemKind = "none";
+  let attachmentBytes = 0;
   const textAccumulator = [instructionsText];
 
   function observeGeneration() {
@@ -312,6 +469,47 @@ export function parseRequestPayload(body = {}) {
     if (!item || typeof item !== "object") continue;
     const type = String(item.type ?? "").toLowerCase();
     const role = String(item.role ?? "").toLowerCase();
+
+    if (isGeminiFormat && Array.isArray(item.parts)) {
+      attachmentBytes += estimateAttachmentBytes(item.parts);
+      const partText = extractGeminiPartsText(item.parts);
+      if (partText) textAccumulator.push(partText);
+      const fnCalls = item.parts.filter(p => p && (p.functionCall || p.function_call));
+      const fnResponses = item.parts.filter(p => p && (p.functionResponse || p.function_response));
+      for (const p of fnCalls) {
+        const fc = p.functionCall || p.function_call;
+        textAccumulator.push(`${fc?.name ?? ""} ${JSON.stringify(fc?.args ?? "")}`);
+      }
+      for (const p of fnResponses) {
+        const fr = p.functionResponse || p.function_response;
+        textAccumulator.push(`${fr?.name ?? ""} ${JSON.stringify(fr?.response ?? "")}`);
+      }
+      if (role === "model" || role === "assistant") {
+        if (partText.trim()) assistantMessages++;
+        if (partText.trim() || fnCalls.length) observeGeneration();
+        toolCallItems += fnCalls.length;
+        lastItemKind = fnCalls.length ? "tool_call" : "assistant";
+      } else {
+        inModelGenerationBlock = false;
+        if (fnResponses.length > 0) {
+          toolOutputItems += fnResponses.length;
+          lastItemKind = "tool_output";
+        }
+        const cleaned = stripCodexSyntheticEnvelopes(partText);
+        if (cleaned || hasGeminiAttachment(item.parts)) {
+          rawUserItems++;
+          humanUserTurns++;
+          const prompt = cleaned || "图片或附件反馈";
+          if (!firstHumanPrompt) firstHumanPrompt = prompt;
+          latestHumanPrompt = prompt;
+          if (/^\/compact(?:\s+[^\n]*)?$/i.test(cleaned) && !compactionEvidence) compactionEvidence = "command";
+          lastItemKind = "user";
+        }
+      }
+      continue;
+    }
+
+    attachmentBytes += estimateAttachmentBytes(item.content);
     const text = extractContentText(item.content ?? item);
     if (text) textAccumulator.push(text);
 
@@ -359,29 +557,65 @@ export function parseRequestPayload(body = {}) {
 
   const toolsJson = Array.isArray(body.tools) ? JSON.stringify(body.tools) : "";
   const fullScannableText = textAccumulator.filter(Boolean).join("\n");
+  const estimatedPayloadBytes = Buffer.byteLength(fullScannableText, "utf8") + Buffer.byteLength(toolsJson, "utf8") + attachmentBytes;
   return {
+    protocol: isGeminiFormat ? "gemini" : Array.isArray(body.messages) ? "chat" : "responses",
     instructionsText, humanUserTurns, rawUserItems, assistantMessages,
     toolCallItems, toolOutputItems, historyConservativeRounds,
     historyStrictTurns: assistantMessages + toolCallItems,
     totalItems: items.length, firstHumanPrompt, latestHumanPrompt,
     compactionEvidence, isIncremental: Boolean(body.previous_response_id),
     estimatedChars: fullScannableText.length + toolsJson.length,
+    estimatedPayloadBytes,
     estimatedInputTokens: estimateTextTokens(fullScannableText) + Math.ceil(toolsJson.length / 4.2),
     lastItemKind, fullScannableText
   };
 }
 
-/** 成功完成且有可观察输出的响应才计入本地回合。 */
+/** 成功完成且有可观察输出的响应才计入本地回合；同时提取服务端交接响应头、429 与安全拒绝信号。 */
 export function parseResponsePayload(reply = {}, ctx = {}) {
   const response = reply?.response ?? reply ?? {};
   const httpStatus = Number(ctx.status ?? reply?.status_code ?? (response.error ? 500 : 200));
-  const finishReason = response.choices?.[0]?.finish_reason;
+  const finishReason = String(
+    response.choices?.[0]?.finish_reason ??
+    response.candidates?.[0]?.finishReason ??
+    response.candidates?.[0]?.finish_reason ??
+    ""
+  ).toLowerCase();
+  const blockReason = String(
+    response.promptFeedback?.blockReason ??
+    response.prompt_feedback?.block_reason ??
+    ""
+  ).toLowerCase();
+  const errorText = [
+    response.error?.code,
+    response.error?.type,
+    response.error?.message,
+    typeof response.error === "string" ? response.error : ""
+  ].filter(Boolean).join(" ");
+  const isSafetyRejection =
+    SAFETY_FINISH_REASONS.has(finishReason) ||
+    Boolean(blockReason) ||
+    /\b(?:content_filter|content_policy|safety|policy_violation|safety_refusal)\b/i.test(errorText) ||
+    /安全拒绝|安全策略/.test(errorText);
+
   const isError = ctx.success === false || Boolean(response.error) ||
     (Number.isFinite(httpStatus) && httpStatus >= 400) ||
-    UNFINISHED_STATUSES.has(response.status) || ["length", "content_filter"].includes(finishReason);
+    UNFINISHED_STATUSES.has(response.status) ||
+    ["length", "max_tokens", "content_filter", "safety", "prohibited_content", "recitation"].includes(finishReason) ||
+    Boolean(blockReason);
+
   const usage = response.usage ?? reply?.usage;
-  const input = Number(usage?.input_tokens ?? usage?.prompt_tokens ?? 0);
-  const output = Number(usage?.output_tokens ?? usage?.completion_tokens ?? 0);
+  const geminiUsage = response.usageMetadata ?? reply?.usageMetadata;
+  const input = Number(usage?.input_tokens ?? usage?.prompt_tokens ?? geminiUsage?.promptTokenCount ?? 0);
+  const output = Number(usage?.output_tokens ?? usage?.completion_tokens ?? geminiUsage?.candidatesTokenCount ?? 0);
+
+  const serverHandoffStatus = (
+    getHeaderIgnoreCase(ctx?.responseHeaders, "x-pirten-handoff-status") ||
+    getHeaderIgnoreCase(reply?.headers, "x-pirten-handoff-status") ||
+    getHeaderIgnoreCase(ctx?.headers, "x-pirten-handoff-status")
+  ).toLowerCase();
+
   let emittedAssistantMsg = 0;
   let emittedToolCalls = 0;
   if (!isError && Array.isArray(response.output)) {
@@ -396,11 +630,24 @@ export function parseResponsePayload(reply = {}, ctx = {}) {
       emittedToolCalls = Array.isArray(message.tool_calls) ? message.tool_calls.length : 0;
       if (extractContentText(message.content).trim()) emittedAssistantMsg++;
     }
+  } else if (!isError && Array.isArray(response.candidates)) {
+    const parts = response.candidates[0]?.content?.parts;
+    if (Array.isArray(parts)) {
+      for (const part of parts) {
+        if (!part || typeof part !== "object") continue;
+        if (part.functionCall || part.function_call) emittedToolCalls++;
+        else if (typeof part.text === "string" && !part.thought && part.text.trim()) emittedAssistantMsg++;
+      }
+    }
   }
   const emittedAny = !isError && (emittedAssistantMsg > 0 || emittedToolCalls > 0);
   return {
     httpStatus: Number.isFinite(httpStatus) ? httpStatus : 200,
-    isError, is503: httpStatus === 503,
+    isError,
+    is503: httpStatus === 503,
+    is429: httpStatus === 429,
+    isSafetyRejection,
+    serverHandoffStatus,
     actualInputTokens: Number.isFinite(input) && input > 0 ? input : 0,
     actualOutputTokens: Number.isFinite(output) && output > 0 ? output : 0,
     emittedAssistantMsg, emittedToolCalls,
@@ -492,15 +739,15 @@ export function sanitizeWindowTitle(rawPrompt = "", maxChars = 30) {
 }
 
 /**
- * 判断首句是否为标准 HANDOFF.md 交接续接指令（豁免重复题目告警）
+ * 判断首句是否为标准 HANDOFF.md 交接续接指令（豁免重复题目告警，兼容新版具体开场白写法）
  */
 export function isHandoffContinuationPrompt(prompt = "") {
   if (typeof prompt !== "string" || !prompt.trim()) return false;
   const trimmed = prompt.trim();
   return (
-    /阅读\s*`?HANDOFF\.md`?/i.test(trimmed) ||
-    /read\s+`?HANDOFF\.md`?\s+(?:and\s+)?continue/i.test(trimmed) ||
-    /^`?HANDOFF\.md`?\s*继续/.test(trimmed)
+    /(?:先|请先|请)?(?:阅读|读取|读一下|读|查看|参考)\s*`?HANDOFF\.md`?/i.test(trimmed) ||
+    /`?HANDOFF\.md`?\s*(?:继续|接手|续接)/.test(trimmed) ||
+    /\bread\s+`?HANDOFF\.md`?/i.test(trimmed)
   );
 }
 
@@ -607,18 +854,21 @@ function createSessionRecord(id, parsed, route, now, isHandoff) {
     interruptedCalls: 0,
     inFlightCount: 0,
 
-    // 可见用户消息、保守完成回合与助手/工具条目。
+    // 可见用户消息、保守完成回合（历史助手轮次，工具调用不另加轮数）与辅助工具计数。
     userTurns: parsed.isIncremental ? 0 : parsed.humanUserTurns,
     conservativeRounds: parsed.isIncremental ? 0 : parsed.historyConservativeRounds,
     strictTurns: parsed.isIncremental ? 0 : parsed.historyStrictTurns,
     toolCallCount: parsed.isIncremental ? 0 : parsed.toolCallItems,
+    toolOutputCount: parsed.isIncremental ? 0 : parsed.toolOutputItems,
 
-    // 上下文 Token 指标
+    // 上下文 Token 与服务端交接响应头指标
     inputTokens: parsed.estimatedInputTokens,
     tokenSource: "estimated",
     lastActualInputTokens: 0,
     lastCalibratedEstimate: 0,
     outputTokensTotal: 0,
+    serverHandoffStatus: "",
+    serverHandoffUpdatedAt: 0,
 
     lastEndedWithToolCall: false,
 
@@ -637,40 +887,57 @@ function createSessionRecord(id, parsed, route, now, isHandoff) {
  */
 export function evaluateSessionStatus(session, options = {}, now = Date.now()) {
   const opts = normalizeOptions(options);
+  const limits = resolveSessionLimits(session, opts);
   const isBackground = session.kind === "background_memory";
   const countsKnown = session.countSource !== "unverified" && !session.mixedProviderHistory;
-  const meetsLocalThreshold = !isBackground && countsKnown && session.userTurns >= opts.minUserTurns &&
-    session.conservativeRounds >= opts.minQualifyRounds;
-  const missingUserTurns = Math.max(0, opts.minUserTurns - session.userTurns);
-  const missingRounds = Math.max(0, opts.minQualifyRounds - session.conservativeRounds);
+  const meetsLocalThreshold = !isBackground && countsKnown && session.userTurns >= limits.minUserTurns &&
+    session.conservativeRounds >= limits.minQualifyRounds;
+  const missingUserTurns = Math.max(0, limits.minUserTurns - session.userTurns);
+  const missingRounds = Math.max(0, limits.minQualifyRounds - session.conservativeRounds);
   const idleMs = Math.max(0, now - session.lastActivityAt);
   const isRunning = session.inFlightCount > 0;
   const needsFollowUp = !isBackground && countsKnown && !session.archived && !meetsLocalThreshold &&
     session.totalCalls > 0 && !isRunning && idleMs >= opts.idleRescueMinutes * 60_000;
+  const inBonusZone = !isBackground && countsKnown && meetsLocalThreshold &&
+    session.conservativeRounds >= limits.bonusMinRounds && session.conservativeRounds <= limits.bonusMaxRounds;
+  const serverHandoffStatus = String(session.serverHandoffStatus || "").toLowerCase();
+  const isServerRotateRequired = serverHandoffStatus === "rotate_required";
+  const isServerWarn = serverHandoffStatus === "warn";
   const hasRisk = session.alerts.some(a => a.level === "warn" || a.level === "danger");
   const hasCriticalRisk = session.alerts.some(a => a.level === "danger");
-  const isDangerLimit = session.totalCalls >= opts.dangerCalls || (countsKnown && session.strictTurns >= opts.dangerTurns) || session.inputTokens >= opts.dangerTokens;
-  const isWarnHandoff = session.totalCalls >= opts.warnCalls || (countsKnown && session.strictTurns >= opts.warnTurns) || session.inputTokens >= opts.warnTokens;
+  const isDangerLimit = isServerRotateRequired || session.totalCalls >= limits.dangerCalls ||
+    (countsKnown && session.conservativeRounds >= limits.dangerTurns) || session.inputTokens >= limits.dangerTokens;
+  const isWarnHandoff = isServerRotateRequired || isServerWarn || session.totalCalls >= limits.warnCalls ||
+    (countsKnown && session.conservativeRounds >= limits.warnTurns) || session.inputTokens >= limits.warnTokens;
   const handoffReasons = [];
-  if (session.totalCalls >= opts.warnCalls) handoffReasons.push(`请求尝试 ${session.totalCalls}/${opts.maxCalls}`);
-  if (countsKnown && session.strictTurns >= opts.warnTurns) handoffReasons.push(`助手与工具条目 ${session.strictTurns}`);
-  if (session.inputTokens >= opts.warnTokens) handoffReasons.push(`上下文 ${Math.round(session.inputTokens / 1000)}K tokens`);
+  if (isServerRotateRequired) handoffReasons.push("服务端要求换新会话 (rotate_required)");
+  else if (isServerWarn) handoffReasons.push("服务端交接提醒 (X-Pirten-Handoff-Status: warn)");
+  if (session.totalCalls >= limits.warnCalls) handoffReasons.push(`请求尝试 ${session.totalCalls}/${limits.maxCalls}`);
+  if (countsKnown && session.conservativeRounds >= limits.warnTurns) handoffReasons.push(`助手轮次 ${session.conservativeRounds}/${limits.maxTurns}`);
+  if (session.inputTokens >= limits.warnTokens) handoffReasons.push(`上下文 ${Math.round(session.inputTokens / 1000)}K/${Math.round(limits.maxTokens / 1000)}K tokens`);
   let level = "normal";
   let badgeText = "尚未满足本地计数条件";
   if (isBackground) badgeText = "后台记忆任务（按任务特征识别）";
   else if (!countsKnown) badgeText = "历史计数待校正";
-  else if (meetsLocalThreshold) { level = "qualified"; badgeText = "达到本地计数条件"; }
+  else if (meetsLocalThreshold) {
+    level = "qualified";
+    badgeText = inBonusZone ? "达到本地计数条件 · 已入 +10% 加分区" : "达到本地计数条件";
+  }
   if (!isBackground && needsFollowUp) { level = "rescue"; badgeText = `待跟进 · 缺 ${missingUserTurns} 条用户消息 / ${missingRounds} 个回合`; }
   if (hasRisk) { level = "warn"; badgeText = "存在风险提醒"; }
-  if (isWarnHandoff) { level = "warn"; badgeText = "已到交接预警线"; }
-  if (hasCriticalRisk || isDangerLimit) { level = "danger"; badgeText = isDangerLimit ? "请收尾并写 HANDOFF.md" : "存在重要风险提醒"; }
+  if (isWarnHandoff) { level = "warn"; badgeText = isServerWarn ? "服务端已提示交接" : "已到 85% 交接预警线"; }
+  if (hasCriticalRisk || isDangerLimit) {
+    level = "danger";
+    badgeText = isServerRotateRequired ? "请立即换新会话" : isDangerLimit ? "请收尾并写 HANDOFF.md" : "存在重要风险提醒";
+  }
   return {
     level, badgeText, meetsLocalThreshold, missingUserTurns, missingRounds,
     needsFollowUp, isRunning, idleMinutes: Math.floor(idleMs / 60_000),
     isWarnHandoff, isDangerLimit, hasRisk, handoffReasons,
-    callsPercent: Math.min(100, Math.round(session.totalCalls / opts.maxCalls * 100)),
-    turnsPercent: Math.min(100, Math.round(session.strictTurns / opts.warnTurns * 100)),
-    tokensPercent: Math.min(100, Math.round(session.inputTokens / opts.maxTokens * 100))
+    inBonusZone, serverHandoffStatus, limits,
+    callsPercent: Math.min(100, Math.round(session.totalCalls / limits.maxCalls * 100)),
+    turnsPercent: Math.min(100, Math.round(session.conservativeRounds / limits.maxTurns * 100)),
+    tokensPercent: Math.min(100, Math.round(session.inputTokens / limits.maxTokens * 100))
   };
 }
 
@@ -785,7 +1052,7 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
             level: "warn",
             dedupeKey: other.id,
             title: "疑似重复派发相同题目",
-            message: `首句任务与窗口「${other.title}」相似度 ${Math.round(sim * 100)}%，重复任务可能被判“不重复计奖”。`,
+            message: `首句任务与窗口「${other.title}」相似度 ${Math.round(sim * 100)}%，同题达计奖上限后不再加分（合格会话仍可分别计入通过率与分档）。`,
             timestamp: now
           });
           notifications.push({
@@ -841,7 +1108,7 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
   } else {
     session.mainCalls += 1;
     session.lastRequestShape = {
-      protocol: Array.isArray(body.messages) ? "chat" : "responses",
+      protocol: parsed.protocol || (Array.isArray(body.messages) ? "chat" : "responses"),
       items: parsed.totalItems,
       rawUserItems: parsed.rawUserItems,
       userMessages: parsed.humanUserTurns,
@@ -871,6 +1138,21 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
       }
     }
 
+    if (parsed.estimatedPayloadBytes >= PAYLOAD_WARN_BYTES) {
+      const sizeMiB = (parsed.estimatedPayloadBytes / (1024 * 1024)).toFixed(1);
+      const overMax = parsed.estimatedPayloadBytes >= PAYLOAD_MAX_BYTES;
+      const alert = {
+        code: "PAYLOAD_SIZE_WARN",
+        level: overMax ? "danger" : "warn",
+        title: overMax ? "单次请求体疑似超过 32 MiB 上限" : "单次请求体接近 32 MiB 上限",
+        message: `当前估算请求体约 ${sizeMiB} MiB（网关上限 32 MiB），请避免继续塞入大文件或超长日志。`,
+        timestamp: now
+      };
+      if (addAlertOnce(session, alert)) {
+        notifications.push({ key: `${rootSessionId}:PAYLOAD_SIZE_WARN`, level: alert.level, title: alert.title, body: alert.message });
+      }
+    }
+
     // 完整请求重新校准当前可见历史，增量请求在已知历史上累计。
     if (!parsed.isIncremental) {
       session.incrementalBase = null;
@@ -878,6 +1160,7 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
       session.conservativeRounds = parsed.historyConservativeRounds;
       session.strictTurns = parsed.historyStrictTurns;
       session.toolCallCount = parsed.toolCallItems;
+      session.toolOutputCount = parsed.toolOutputItems;
       session.countSource = session.mixedProviderHistory ? "unverified" : "request_history";
     } else {
       if (session.incrementalBase?.responseId !== body.previous_response_id) {
@@ -886,7 +1169,8 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
           userTurns: session.userTurns,
           conservativeRounds: session.conservativeRounds,
           strictTurns: session.strictTurns,
-          toolCallCount: session.toolCallCount
+          toolCallCount: session.toolCallCount,
+          toolOutputCount: session.toolOutputCount || 0
         };
       }
       const base = session.incrementalBase;
@@ -894,6 +1178,7 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
       session.conservativeRounds = base.conservativeRounds + parsed.historyConservativeRounds;
       session.strictTurns = base.strictTurns + parsed.historyStrictTurns;
       session.toolCallCount = base.toolCallCount + parsed.toolCallItems;
+      session.toolOutputCount = (base.toolOutputCount || 0) + parsed.toolOutputItems;
     }
 
     // 校准或更新输入上下文 Token
@@ -907,6 +1192,15 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
   }
 
   // 6. 检测会话中途切换模型（规则 3）或混入 codex-auto-review（规则 4）
+  const bareModel = relevance.route.bareModel;
+  const isSupported = isSupportedPirtenModel(bareModel, opts);
+  const switchedMidSession = Boolean(
+    bareModel &&
+    session.primaryModel &&
+    bareModel !== session.primaryModel &&
+    !bareModel.includes(session.primaryModel) &&
+    !session.primaryModel.includes(bareModel)
+  );
   if (relevance.isAutoReview) {
     addAlertOnce(session, {
       code: "AUTO_REVIEW_DETECTED",
@@ -915,16 +1209,16 @@ export function recordGatewayRequest(state, body = {}, ctx = {}, rawOptions = {}
       message: "请在 ~/.codex/config.toml 顶层设置 approvals_reviewer = \"user\"。",
       timestamp: now
     });
-  } else if (
-    relevance.route.bareModel &&
-    !relevance.route.bareModel.includes(opts.targetModel)
-  ) {
+  } else if (bareModel && (!isSupported || switchedMidSession)) {
+    const reasonText = !isSupported
+      ? `检测到模型「${relevance.route.rawModel}」（允许模型为 ${opts.targetModel} / ${opts.geminiModel}），请核对会话路由。`
+      : `会话中途从「${session.primaryModel}」切换为「${relevance.route.rawModel}」，请勿在同一会话中途换模型。`;
     const added = addAlertOnce(session, {
       code: "MODEL_SWITCH",
       level: "danger",
       dedupeKey: relevance.route.rawModel,
-      title: "会话中途切换了非目标模型",
-      message: `检测到模型「${relevance.route.rawModel}」（目标模型为 ${opts.targetModel}），请核对会话路由。`,
+      title: !isSupported ? "会话请求了非目标模型" : "会话中途切换了模型",
+      message: reasonText,
       timestamp: now
     });
     if (added) {
@@ -1028,10 +1322,75 @@ export function recordGatewayResponse(
 
   const parsedReply = parseResponsePayload(reply, ctx);
 
+  // 优先捕获服务端 X-Pirten-Handoff-Status 响应头（即使响应报错也记录）
+  if (parsedReply.serverHandoffStatus === "warn" || parsedReply.serverHandoffStatus === "rotate_required") {
+    session.serverHandoffStatus = parsedReply.serverHandoffStatus;
+    session.serverHandoffUpdatedAt = now;
+    const isRotate = parsedReply.serverHandoffStatus === "rotate_required";
+    addAlertOnce(session, {
+      code: isRotate ? "SERVER_ROTATE_REQUIRED" : "SERVER_HANDOFF_WARN",
+      level: isRotate ? "danger" : "warn",
+      title: isRotate ? "服务端要求立即换新会话" : "服务端发出交接预警",
+      message: isRotate
+        ? "收到 X-Pirten-Handoff-Status: rotate_required，请立即停止本会话并新开会话续接。"
+        : "收到 X-Pirten-Handoff-Status: warn，请尽快收尾当前最小改动并写入 HANDOFF.md。",
+      timestamp: now
+    });
+  }
+
+  // 追踪上游安全拒绝（10 分钟内达 3 次会暂挂 10 分钟，禁止原样重发）
+  if (parsedReply.isSafetyRejection) {
+    if (!Array.isArray(state.safetyRejections)) state.safetyRejections = [];
+    state.safetyRejections.push({ provider: opts.providerId, timestamp: now });
+    state.safetyRejections = state.safetyRejections.filter(
+      item => item && now - item.timestamp <= SAFETY_REJECTION_WINDOW_MS
+    );
+    const recentCount = state.safetyRejections.filter(item => item.provider === opts.providerId).length;
+    const reachedThreshold = recentCount >= SAFETY_REJECTION_THRESHOLD;
+    const safetyAlert = {
+      code: "SAFETY_REJECTION",
+      level: reachedThreshold ? "danger" : "warn",
+      dedupeKey: `safety_${recentCount}`,
+      title: reachedThreshold ? "上游安全拒绝已达暂挂红线" : "检测到上游安全拒绝",
+      message: `近 10 分钟内已发生 ${recentCount}/${SAFETY_REJECTION_THRESHOLD} 次安全拒绝（达 3 次将暂挂 10 分钟），请修改内容，不要原样重发。`,
+      timestamp: now
+    };
+    if (addAlertOnce(session, safetyAlert)) {
+      notifications.push({
+        key: `${session.id}:SAFETY_REJECTION:${recentCount}`,
+        level: safetyAlert.level,
+        title: `Pirten 安全拒绝提醒（${recentCount}/3）`,
+        body: safetyAlert.message
+      });
+    }
+    if (reachedThreshold) {
+      const globalSafety = {
+        code: "SAFETY_SUSPEND_RISK",
+        provider: opts.providerId,
+        level: "danger",
+        title: "上游安全拒绝 10 分钟内已达 3 次",
+        message: "账号可能触发 10 分钟暂挂，请暂停重试并检查提示词/输出，切勿原样重发。",
+        timestamp: now
+      };
+      if (!state.globalAlerts.some(a => a.code === "SAFETY_SUSPEND_RISK" && a.provider === opts.providerId && now - a.timestamp <= SAFETY_REJECTION_WINDOW_MS)) {
+        state.globalAlerts.push(globalSafety);
+      }
+    }
+  }
+
   if (parsedReply.isError) {
     session.retryOrErrorCalls += 1;
     if (flight.isSubagent && session.subagents[flight.rawKey]) session.subagents[flight.rawKey].retryOrErrorCalls = (session.subagents[flight.rawKey].retryOrErrorCalls || 0) + 1;
-    if (parsedReply.is503) {
+    if (parsedReply.is429) {
+      addAlertOnce(session, {
+        code: "UPSTREAM_429",
+        level: "info",
+        dedupeKey: `429_${session.retryOrErrorCalls}`,
+        title: "上游返回 429（繁忙/限流，已计入请求尝试）",
+        message: `繁忙时请优先续聊已有会话，新开会话请退避重试（累计异常 ${session.retryOrErrorCalls} 次）。`,
+        timestamp: now
+      });
+    } else if (parsedReply.is503) {
       addAlertOnce(session, {
         code: "UPSTREAM_503",
         level: "info",
@@ -1091,21 +1450,25 @@ export function recordGatewayResponse(
 
 function collectThresholdNotifications(session, opts, now, notifications) {
   const evalResult = evaluateSessionStatus(session, opts, now);
+  const limits = evalResult.limits;
 
   if (evalResult.isDangerLimit && !session.notifiedKeys.includes("LIMIT_DANGER")) {
     session.notifiedKeys.push("LIMIT_DANGER");
+    const isRotate = evalResult.serverHandoffStatus === "rotate_required";
     notifications.push({
       key: `${session.id}:LIMIT_DANGER`,
       level: "danger",
-      title: `🔴 Pirten 交接提醒：接近 ${opts.maxCalls} 次/${Math.round(opts.maxTokens / 1000)}K 参考上限`,
-      body: `窗口「${session.title}」当前 ${evalResult.handoffReasons.join("，")}，请立即停止新任务并写 HANDOFF.md！`
+      title: isRotate
+        ? "🔴 Pirten 交接红线：服务端要求立即换新会话"
+        : `🔴 Pirten 交接提醒：接近 ${limits.maxCalls} 次/${Math.round(limits.maxTokens / 1000)}K 上限`,
+      body: `窗口「${session.title}」当前 ${evalResult.handoffReasons.join("，")}，请立即停止新任务并写 HANDOFF.md 换新会话！`
     });
   } else if (evalResult.isWarnHandoff && !session.notifiedKeys.includes("HANDOFF_WARN")) {
     session.notifiedKeys.push("HANDOFF_WARN");
     notifications.push({
       key: `${session.id}:HANDOFF_WARN`,
       level: "warn",
-      title: "🟡 Pirten 交接预警：已达到配置的提醒线",
+      title: "🟡 Pirten 交接预警：已达 85% 预警线",
       body: `窗口「${session.title}」已达 ${evalResult.handoffReasons.join("，")}，可点击监控台一键复制 HANDOFF.md 收尾指令。`
     });
   }
@@ -1269,9 +1632,12 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
         conservativeRounds: session.conservativeRounds,
         strictTurns: session.strictTurns,
         toolCallCount: session.toolCallCount,
+        toolOutputCount: session.toolOutputCount || 0,
         inputTokens: session.inputTokens,
         tokenSource: session.tokenSource,
         outputTokensTotal: session.outputTokensTotal,
+        serverHandoffStatus: session.serverHandoffStatus || "",
+        serverHandoffUpdatedAt: session.serverHandoffUpdatedAt || 0,
         subagents: Object.values(session.subagents || {}).sort((a, b) => b.lastSeenAt - a.lastSeenAt),
         alerts: session.alerts.slice().sort((a, b) => b.timestamp - a.timestamp),
         archived: Boolean(session.archived),
@@ -1295,11 +1661,13 @@ export function buildDashboardViewModel(state, rawOptions = {}, now = Date.now()
     options: {
       providerId: opts.providerId,
       targetModel: opts.targetModel,
+      geminiModel: opts.geminiModel,
       warnCalls: opts.warnCalls,
       dangerCalls: opts.dangerCalls,
       maxCalls: opts.maxCalls,
       warnTurns: opts.warnTurns,
       dangerTurns: opts.dangerTurns,
+      maxTurns: opts.maxTurns,
       minUserTurns: opts.minUserTurns,
       minQualifyRounds: opts.minQualifyRounds,
       warnTokens: opts.warnTokens,
